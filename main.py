@@ -7,7 +7,12 @@ from src.visual_servoing_dataset.calibration.calibration_generator import (
     generate_charuco_board_files,
 )
 from src.visual_servoing_dataset.calibration.calibration_manager import CalibrationManager
+from src.visual_servoing_dataset.calibration.uncertainty import compute_session_uncertainty
 from src.visual_servoing_dataset.collector.dataset_collector import DatasetCollector
+from src.visual_servoing_dataset.collector.scene_profiler import (
+    profile_dataset_directory,
+    profile_single_scene,
+)
 from src.visual_servoing_dataset.collector.session_manager import SessionManager
 from src.visual_servoing_dataset.config import AppConfig, load_config
 from src.visual_servoing_dataset.robot.denso_controller import DensoRobotController
@@ -143,6 +148,44 @@ def parse_args():
         help="Testar conexão HTTP com o Cam-App, calibração automática e captura nas configurações 'auto' e 'manual_calibrado'.",
     )
     parser.add_argument(
+        "--skip-warmup",
+        action="store_true",
+        help="Bloco A3: Pular a rotina de warm-up térmico antes da Fase 0 e da Fase 3.",
+    )
+    parser.add_argument(
+        "--profile-scene",
+        action="store_true",
+        help="Bloco A4: Perfilar uma única cena (8 métricas objetivas em ROI 80%) salvando scene.json.",
+    )
+    parser.add_argument(
+        "--scene-id",
+        type=str,
+        default=None,
+        help="Identificador da cena para --profile-scene (ex: planar_01).",
+    )
+    parser.add_argument(
+        "--image",
+        type=str,
+        default=None,
+        help="Caminho da imagem P0 para --profile-scene.",
+    )
+    parser.add_argument(
+        "--profile-dataset",
+        action="store_true",
+        help="Bloco A4: Perfilar todas as cenas do dataset e gerar scene_profile_report.md.",
+    )
+    parser.add_argument(
+        "--compute-uncertainty",
+        action="store_true",
+        help="Bloco A5: Calcular/recalcular orçamento de incerteza Monte Carlo para H_gt e gerar uncertainty_report.md.",
+    )
+    parser.add_argument(
+        "--session",
+        type=str,
+        default=None,
+        help="Diretório de sessão/dataset para --profile-dataset e --compute-uncertainty (padrão: dataset.output_dir).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Forçar execução em modo de simulação (sem exigir robô ou smartphone físicos).",
@@ -257,6 +300,7 @@ def main():
         _, saved_cal_path = cal_mgr.run_calibration(
             verify_poses=args.verify_poses,
             output_profile_path=calib_file_path,
+            skip_warmup=args.skip_warmup,
         )
         if calib_file_path is None:
             calib_file_path = saved_cal_path
@@ -300,13 +344,42 @@ def main():
         session_mgr.analyze_plan(plan_path=poses_plan_path)
         ran_phase = True
 
+    if args.profile_scene:
+        if not args.scene_id or not args.image:
+            logger.error("--profile-scene exige --scene-id <id> e --image <path>.")
+            sys.exit(1)
+        scene_cfg_match = next((s for s in config.scenes if s.name == args.scene_id), None)
+        phys_props = scene_cfg_match.physical_properties_dict() if scene_cfg_match else None
+        out_json = Path(config.dataset.output_dir) / args.scene_id / "scene.json"
+        profile_single_scene(
+            scene_id=args.scene_id,
+            image_path=Path(args.image),
+            output_json_path=out_json,
+            physical_properties=phys_props,
+        )
+        ran_phase = True
+
+    if args.profile_dataset:
+        target_dir = Path(args.session) if args.session else Path(config.dataset.output_dir)
+        profile_dataset_directory(dataset_dir=target_dir, config=config)
+        ran_phase = True
+
+    if args.compute_uncertainty:
+        target_dir = Path(args.session) if args.session else Path(config.dataset.output_dir)
+        compute_session_uncertainty(
+            session_dir=target_dir,
+            config=config,
+            calibration_file=calib_file_path,
+        )
+        ran_phase = True
+
     if args.collect or not ran_phase:
         collector = DatasetCollector(
             config,
             plan_path=poses_plan_path,
             calibration_file=calib_file_path,
         )
-        success = collector.run()
+        success = collector.run(skip_warmup=args.skip_warmup)
         if not success:
             sys.exit(1)
 

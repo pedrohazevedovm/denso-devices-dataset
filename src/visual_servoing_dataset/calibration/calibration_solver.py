@@ -38,6 +38,8 @@ class CharucoFrameDetection:
     object_points_3d_mm: Optional[np.ndarray] # (M, 3) float64 em milímetros
     t_base_to_tcp_mm: np.ndarray              # 4x4 ^B T_{T,k} (translação em mm)
     rejection_reason: Optional[str] = None
+    lens_state: Optional[int] = None
+    inter_capture_drift_mm: Optional[float] = None
 
 
 @dataclass
@@ -127,6 +129,12 @@ class CalibrationSolution:
     board_translation_std_mm: List[float]
     board_rotation_rmse_deg: float
     alternative_methods_comparison: Dict[str, Dict[str, float]]
+    # Bloco A2: Incertezas de intrínsecos, razão de aspecto, diagnóstico por vista e Gate 2
+    std_deviations_intrinsics: Dict[str, Any]
+    fix_aspect_ratio_used: bool
+    unconstrained_fx_fy_ratio: Optional[float]
+    per_view_diagnostics: List[Dict[str, Any]]
+    gate_2_status: Dict[str, Any]
 
 
 def scale_se3_translation(matrix_4x4: np.ndarray, factor: float) -> np.ndarray:
@@ -157,11 +165,19 @@ class CharucoCalibrationSolver:
         min_charuco_corners: int = 8,
         hand_eye_method: str = "PARK",
         num_distortion_coeffs: int = 5,
+        fix_aspect_ratio: bool = False,
+        max_view_rmse_px: float = 1.5,
+        max_accepted_reprojection_rmse_px: float = 0.60,
+        max_accepted_hand_eye_rmse_mm: float = 4.5,
     ):
         self.charuco_spec = charuco_spec
         self.min_charuco_corners = int(min_charuco_corners)
         self.hand_eye_method = hand_eye_method.upper()
         self.num_distortion_coeffs = int(num_distortion_coeffs)
+        self.fix_aspect_ratio = bool(fix_aspect_ratio)
+        self.max_view_rmse_px = float(max_view_rmse_px)
+        self.max_accepted_reprojection_rmse_px = float(max_accepted_reprojection_rmse_px)
+        self.max_accepted_hand_eye_rmse_mm = float(max_accepted_hand_eye_rmse_mm)
 
         self.aruco_dict, self.board = build_charuco_board(charuco_spec)
         self._detector_params = cv2.aruco.DetectorParameters()
@@ -513,17 +529,41 @@ class CharucoCalibrationSolver:
             image_points_list.append(d.charuco_corners_2d.astype(np.float32).reshape(-1, 1, 2))
 
         # ------------------------------------------------------------------
-        # Etapa B: Calibração Intrínseca e de Distorção (cv2.calibrateCamera)
+        # Etapa B: Calibração Intrínseca e de Distorção (cv2.calibrateCameraExtended)
         # ------------------------------------------------------------------
-        initial_k, guess_used = self._extract_camera2_initial_guess(camera2_metadata, (width, height))
+        initial_k_raw, guess_used = self._extract_camera2_initial_guess(camera2_metadata, (width, height))
         calib_flags = cv2.CALIB_USE_INTRINSIC_GUESS if guess_used else 0
+        if self.fix_aspect_ratio:
+            calib_flags |= cv2.CALIB_FIX_ASPECT_RATIO
+
+        if guess_used:
+            k_init = initial_k_raw.copy()
+            if self.fix_aspect_ratio:
+                f_avg = 0.5 * (k_init[0, 0] + k_init[1, 1])
+                k_init[0, 0] = f_avg
+                k_init[1, 1] = f_avg
+        elif self.fix_aspect_ratio:
+            # Garante razão fx/fy = 1.0 (pixels quadrados CMOS) para CALIB_FIX_ASPECT_RATIO
+            k_init = np.eye(3, dtype=np.float64)
+        else:
+            k_init = None
+
         dist_init = np.zeros((self.num_distortion_coeffs, 1), dtype=np.float64)
 
-        reproj_rmse, k_est, dist_est, rvecs, tvecs = cv2.calibrateCamera(
+        (
+            reproj_rmse,
+            k_est,
+            dist_est,
+            rvecs,
+            tvecs,
+            std_dev_intrinsics,
+            _std_dev_extrinsics,
+            per_view_errors,
+        ) = cv2.calibrateCameraExtended(
             objectPoints=object_points_list,
             imagePoints=image_points_list,
             imageSize=(width, height),
-            cameraMatrix=initial_k if guess_used else None,  # type: ignore[arg-type]
+            cameraMatrix=k_init,  # type: ignore[arg-type]
             distCoeffs=dist_init,
             flags=calib_flags,
         )
@@ -531,12 +571,68 @@ class CharucoCalibrationSolver:
         k_matrix = np.asarray(k_est, dtype=np.float64).reshape(3, 3)
         dist_flat = np.asarray(dist_est, dtype=np.float64).reshape(-1)[: self.num_distortion_coeffs]
 
-        per_view_rmse: List[float] = []
-        for idx, (obj_pts, img_pts) in enumerate(zip(object_points_list, image_points_list)):
-            proj_pts, _ = cv2.projectPoints(obj_pts, rvecs[idx], tvecs[idx], k_matrix, dist_flat)
-            err = np.linalg.norm(proj_pts.reshape(-1, 2) - img_pts.reshape(-1, 2), axis=1)
-            view_rmse = float(np.sqrt(np.mean(err ** 2)))
-            per_view_rmse.append(round(view_rmse, 6))
+        # Extrair desvios-padrão dos parâmetros intrínsecos (para Bloco A5)
+        std_arr = np.asarray(std_dev_intrinsics, dtype=np.float64).reshape(-1)
+
+        def _std_at(index: int) -> float:
+            if index < len(std_arr) and np.isfinite(std_arr[index]):
+                return float(std_arr[index])
+            return 0.0
+
+        sigma_fx_raw = _std_at(0)
+        sigma_fy = _std_at(1)
+        # Com CALIB_FIX_ASPECT_RATIO, OpenCV reporta std(fx)=0 pois fx está acoplado a fy (razão 1:1)
+        sigma_fx_eff = sigma_fy if (self.fix_aspect_ratio and sigma_fx_raw == 0.0) else sigma_fx_raw
+        std_intr_dict: Dict[str, Any] = {
+            "fx": round(sigma_fx_eff, 6),
+            "fx_raw": round(sigma_fx_raw, 6),
+            "fy": round(sigma_fy, 6),
+            "cx": round(_std_at(2), 6),
+            "cy": round(_std_at(3), 6),
+            "k1": round(_std_at(4), 8),
+            "k2": round(_std_at(5), 8),
+            "p1": round(_std_at(6), 8),
+            "p2": round(_std_at(7), 8),
+            "k3": round(_std_at(8), 8),
+            "raw_vector": [round(float(v), 8) if np.isfinite(v) else 0.0 for v in std_arr[:9]],
+        }
+
+        # Rodada diagnóstica opcional sem CALIB_FIX_ASPECT_RATIO (em memória, não altera perfil oficial)
+        unconstrained_fx_fy_ratio: Optional[float] = None
+        if self.fix_aspect_ratio:
+            try:
+                unc_flags = calib_flags & ~cv2.CALIB_FIX_ASPECT_RATIO
+                _, k_unc, *_ = cv2.calibrateCameraExtended(
+                    objectPoints=object_points_list,
+                    imagePoints=image_points_list,
+                    imageSize=(width, height),
+                    cameraMatrix=initial_k_raw.copy() if guess_used else None,  # type: ignore[arg-type]
+                    distCoeffs=np.zeros((self.num_distortion_coeffs, 1), dtype=np.float64),
+                    flags=unc_flags,
+                )
+                if k_unc is not None and abs(float(k_unc[1, 1])) > 1e-9:
+                    unconstrained_fx_fy_ratio = round(float(k_unc[0, 0]) / float(k_unc[1, 1]), 6)
+            except Exception as exc:
+                logger.debug(f"Rodada diagnóstica unconstrained fx/fy falhou: {exc}")
+        elif abs(float(k_matrix[1, 1])) > 1e-9:
+            unconstrained_fx_fy_ratio = round(float(k_matrix[0, 0]) / float(k_matrix[1, 1]), 6)
+
+        per_view_arr = np.asarray(per_view_errors, dtype=np.float64).reshape(-1)
+        per_view_rmse: List[float] = [round(float(v), 6) for v in per_view_arr]
+        per_view_diagnostics: List[Dict[str, Any]] = []
+        for det_item, view_rmse in zip(valid_dets, per_view_rmse):
+            per_view_diagnostics.append({
+                "pose_id": det_item.pose_id,
+                "corners_detected": int(det_item.corners_count),
+                "reprojection_rmse_px": view_rmse,
+                "lens_state": det_item.lens_state,
+                "inter_capture_drift_mm": (
+                    round(float(det_item.inter_capture_drift_mm), 6)
+                    if det_item.inter_capture_drift_mm is not None
+                    else None
+                ),
+                "is_outlier": bool(view_rmse > self.max_view_rmse_px),
+            })
 
         # ------------------------------------------------------------------
         # Etapa C: Estimação de Pose por Vista (solvePnP) e Hand-Eye (AX = XB)
@@ -646,13 +742,47 @@ class CharucoCalibrationSolver:
             except Exception as exc:
                 logger.debug(f"Método alternativo {m_label} falhou: {exc}")
 
-        # Equação do plano do tabuleiro no referencial da base
+        # Equação do plano do tabuleiro no referencial da base: n_base^T * X_B = d_base >= 0
         normal_base = t_base_to_board_mean_mm[:3, 2].copy()
         normal_norm = float(np.linalg.norm(normal_base))
         if normal_norm > 1e-12:
             normal_base /= normal_norm
         origin_board_m = t_base_to_board_mean_mm[:3, 3] / 1000.0
-        plane_dist_m = float(abs(np.dot(normal_base, origin_board_m)))
+        dot_val = float(np.dot(normal_base, origin_board_m))
+        if dot_val < 0.0:
+            normal_base = -normal_base
+            dot_val = -dot_val
+        plane_dist_m = dot_val
+
+        # Avaliação automática do Gate 2 (Bloco A2)
+        gate_2_reasons: List[str] = []
+        if float(reproj_rmse) > self.max_accepted_reprojection_rmse_px:
+            gate_2_reasons.append(
+                f"RMSE de reprojeção ({float(reproj_rmse):.4f} px) excede o limiar "
+                f"max_accepted_reprojection_rmse_px ({self.max_accepted_reprojection_rmse_px:.2f} px)"
+            )
+        if float(trans_rmse_mm) > self.max_accepted_hand_eye_rmse_mm:
+            gate_2_reasons.append(
+                f"RMSE Hand-Eye ({float(trans_rmse_mm):.4f} mm) excede o limiar "
+                f"max_accepted_hand_eye_rmse_mm ({self.max_accepted_hand_eye_rmse_mm:.2f} mm)"
+            )
+        moving_views = [
+            v["pose_id"] for v in per_view_diagnostics if v.get("lens_state") not in (None, 0)
+        ]
+        if moving_views:
+            gate_2_reasons.append(
+                f"Vistas capturadas com lens_state != 0: {', '.join(moving_views)}"
+            )
+
+        gate_2_status: Dict[str, Any] = {
+            "passed": len(gate_2_reasons) == 0,
+            "reasons": gate_2_reasons,
+            "reprojection_rmse_px": round(float(reproj_rmse), 6),
+            "max_accepted_reprojection_rmse_px": self.max_accepted_reprojection_rmse_px,
+            "hand_eye_rmse_mm": round(float(trans_rmse_mm), 6),
+            "max_accepted_hand_eye_rmse_mm": self.max_accepted_hand_eye_rmse_mm,
+            "outliers_count": sum(1 for v in per_view_diagnostics if v["is_outlier"]),
+        }
 
         return CalibrationSolution(
             resolution_px=(width, height),
@@ -677,6 +807,11 @@ class CharucoCalibrationSolver:
             board_translation_std_mm=[round(float(v), 6) for v in trans_std_mm],
             board_rotation_rmse_deg=round(rot_rmse_deg, 6),
             alternative_methods_comparison=alt_comparison,
+            std_deviations_intrinsics=std_intr_dict,
+            fix_aspect_ratio_used=self.fix_aspect_ratio,
+            unconstrained_fx_fy_ratio=unconstrained_fx_fy_ratio,
+            per_view_diagnostics=per_view_diagnostics,
+            gate_2_status=gate_2_status,
         )
 
     @staticmethod
@@ -841,3 +976,101 @@ def compute_plane_normal_and_distance_in_cam(
         n_c1 = -n_c1
         d_c1 = -d_c1
     return n_c1, d_c1
+
+
+def format_calibration_report_markdown(profile_dict: Dict[str, Any]) -> str:
+    """Gera o relatório Markdown da Fase 0 (`calibration_report.md`) com Gate 2 e ranking das 5 piores vistas."""
+    cal_id = profile_dict.get("calibration_id", "unknown")
+    intr = profile_dict.get("intrinsics", {})
+    he = profile_dict.get("hand_eye", {})
+    val_m = he.get("validation_metrics", {})
+    locked = profile_dict.get("locked_camera_params", {})
+    gate2 = profile_dict.get("gate_2_status") or {}
+    align = profile_dict.get("dome_focus_alignment") or {}
+    thermal = profile_dict.get("thermal_session") or {}
+    diags: List[Dict[str, Any]] = list(profile_dict.get("per_view_diagnostics") or [])
+
+    passed = gate2.get("passed")
+    status_str = "APROVADO" if passed is True else ("REPROVADO" if passed is False else "N/A")
+    k_mat = intr.get("K") or [[0, 0, 0], [0, 0, 0], [0, 0, 1]]
+    std_intr = intr.get("std_deviations_intrinsics") or {}
+
+    lines: List[str] = [
+        f"# Relatório Metrológico da Fase 0 — `{cal_id}`",
+        "",
+        f"- **Timestamp UTC:** `{profile_dict.get('timestamp_utc', 'N/A')}`",
+        f"- **Smartphone:** `{profile_dict.get('smartphone_id')}` (camera `{profile_dict.get('camera_physical_id')}`)",
+        f"- **Gate 2 Status:** **{status_str}**",
+    ]
+    if gate2.get("reasons"):
+        for r in gate2["reasons"]:
+            lines.append(f"  - Motivo: {r}")
+
+    lines.extend([
+        "",
+        "## 1. Resumo Global (Intrínsecos + Hand-Eye)",
+        "",
+        "| Métrica | Valor |",
+        "|---|---|",
+        f"| Vistas válidas | `{val_m.get('valid_poses_count', len(diags))}` |",
+        f"| Foco travado | `{locked.get('focus_distance_diopters')} D` |",
+        f"| RMSE Reprojeção Global | `{intr.get('reprojection_rmse_px')} px` (Gate 2 $\\le {gate2.get('max_accepted_reprojection_rmse_px', 0.60)}$ px) |",
+        f"| `CALIB_FIX_ASPECT_RATIO` | `{intr.get('fix_aspect_ratio_used')}` (razão livre $f_x/f_y$ = `{intr.get('unconstrained_fx_fy_ratio')}`) |",
+        f"| $f_x, f_y, c_x, c_y$ | `{k_mat[0][0]:.3f}, {k_mat[1][1]:.3f}, {k_mat[0][2]:.3f}, {k_mat[1][2]:.3f}` |",
+        f"| $\\sigma(f_x, f_y, c_x, c_y)$ | `{std_intr.get('fx')}, {std_intr.get('fy')}, {std_intr.get('cx')}, {std_intr.get('cy')}` px |",
+        f"| Hand-Eye ({he.get('method')}) Trans. RMSE | `{val_m.get('board_translation_rmse_mm')} mm` (Gate 2 $\\le {gate2.get('max_accepted_hand_eye_rmse_mm', 4.5)}$ mm) |",
+        f"| Hand-Eye Rot. RMSE | `{val_m.get('board_rotation_rmse_deg')}°` |",
+    ])
+
+    if align:
+        lines.extend([
+            "",
+            "## 2. Alinhamento Focal da Abóbada ($d_0$)",
+            "",
+            f"- **$d_0$ configurado:** `{align.get('configured_d0_mm')} mm` | **Plano focal teórico ($1000/D$):** `{align.get('focal_plane_mm')} mm`",
+            f"- **Divergência:** `{align.get('mismatch_mm')} mm` | **Ajustado automaticamente:** `{align.get('adjusted')}` | **$d_0$ efetivo:** `{align.get('effective_d0_mm')} mm`",
+        ])
+
+    if thermal:
+        ws = thermal.get("warmup_start") or {}
+        we = thermal.get("warmup_end") or {}
+        lines.extend([
+            "",
+            "## 3. Controle Térmico da Sessão",
+            "",
+            f"- **Warm-up executado:** `{thermal.get('warmup_executed')}` (skip: `{thermal.get('skip_reason')}`, duração: `{thermal.get('actual_duration_sec')} s`)",
+            f"- **Início:** Temp = `{ws.get('device_temp_c')} °C`, Bateria = `{ws.get('battery_level_pct')}%` | **Fim:** Temp = `{we.get('device_temp_c')} °C`, Bateria = `{we.get('battery_level_pct')}%`",
+        ])
+
+    if diags:
+        worst5 = sorted(diags, key=lambda x: float(x.get("reprojection_rmse_px", 0.0)), reverse=True)[:5]
+        lines.extend([
+            "",
+            "## 4. Ranking das 5 Piores Vistas (Diagnóstico de Bancada)",
+            "",
+            "| Rank | Pose ID | Cantos | RMSE (px) | `lens_state` | Drift Inter-Captura (mm) | Outlier |",
+            "|---:|---|---:|---:|---:|---:|---|",
+        ])
+        for rk, item in enumerate(worst5, start=1):
+            lines.append(
+                f"| {rk} | `{item['pose_id']}` | {item['corners_detected']} | "
+                f"{item['reprojection_rmse_px']:.4f} | {item.get('lens_state')} | "
+                f"{item.get('inter_capture_drift_mm')} | {'SIM' if item.get('is_outlier') else 'não'} |"
+            )
+
+        lines.extend([
+            "",
+            "## 5. Diagnóstico Completo por Vista",
+            "",
+            "| Pose ID | Cantos | RMSE (px) | `lens_state` | Drift (mm) | Outlier |",
+            "|---|---:|---:|---:|---:|---|",
+        ])
+        for item in diags:
+            lines.append(
+                f"| `{item['pose_id']}` | {item['corners_detected']} | "
+                f"{item['reprojection_rmse_px']:.4f} | {item.get('lens_state')} | "
+                f"{item.get('inter_capture_drift_mm')} | {'SIM' if item.get('is_outlier') else 'não'} |"
+            )
+
+    lines.append("")
+    return "\n".join(lines)

@@ -209,6 +209,10 @@ class SessionManager:
                     "scene_id": scene_cfg.name,
                     "scene_category": scene_cfg.scene_category,
                     "description": scene_cfg.description,
+                    "global_homography_valid": bool(scene_cfg.global_homography_valid),
+                    "plate_thickness_m": float(scene_cfg.plate_thickness_m),
+                    "planarity_deviation_mm": float(scene_cfg.planarity_deviation_mm),
+                    "volumetric_fraction": float(scene_cfg.volumetric_fraction),
                     "p0_cartesian": [round(float(v), 6) for v in measured_p0.to_list()],
                     "p0_joints": [round(float(v), 6) for v in measured_j0.to_list()],
                     "p0_matrix_4x4": matrix_to_row_major_list(t_b_t0),
@@ -331,6 +335,10 @@ class SessionManager:
                 lhs_metadata=lhs_meta,
                 poses=all_candidates,
                 lhs_balance_report=balance_report,
+                global_homography_valid=bool(scene_cfg.global_homography_valid),
+                plate_thickness_m=float(scene_cfg.plate_thickness_m),
+                planarity_deviation_mm=float(scene_cfg.planarity_deviation_mm),
+                volumetric_fraction=float(scene_cfg.volumetric_fraction),
             )
             scenes_plan_map[scene_cfg.name] = scene_plan
             logger.info(

@@ -1,4 +1,5 @@
 import copy
+from dataclasses import dataclass, field
 import json
 import time
 from pathlib import Path
@@ -11,7 +12,33 @@ import requests
 from requests.exceptions import RequestException
 
 from ..config import SmartphoneConfig
+from ..schemas import audit_camera_parameters
 from ..utils.logger import logger
+
+
+@dataclass
+class ConvergenceResult:
+    """Resultado da barreira ativa de estabilização de câmera (Bloco A1)."""
+    preset_name: str
+    converged: bool
+    frame: Optional[np.ndarray]
+    raw_jpeg_bytes: Optional[bytes]
+    metadata: Dict[str, Any]
+    flush_frames_discarded: int
+    convergence_retries: int
+    transition_elapsed_ms: float
+    audit: Dict[str, Any]
+    audit_passed: bool
+    quality_flags: List[str] = field(default_factory=list)
+
+    def telemetry_dict(self) -> Dict[str, Any]:
+        return {
+            "flush_frames_discarded": int(self.flush_frames_discarded),
+            "convergence_retries": int(self.convergence_retries),
+            "transition_elapsed_ms": round(float(self.transition_elapsed_ms), 2),
+            "audit_passed": bool(self.audit_passed),
+            "quality_flags": list(self.quality_flags),
+        }
 
 
 def _create_simulated_image(
@@ -186,6 +213,8 @@ class SmartphoneController:
         self.current_presets: Dict[str, str] = {}
         self.last_applied_settings: Dict[str, Dict[str, Any]] = {}
         self.last_telemetry: Dict[str, Dict[str, Any]] = {}
+        self.last_transition_telemetry: Dict[str, Dict[str, Any]] = {}
+        self._pending_converged_capture: Dict[str, ConvergenceResult] = {}
 
         logger.info(
             "Controlador Cam-App HTTP inicializado (configs ativas: [bold yellow]%s[/bold yellow])",
@@ -262,16 +291,204 @@ class SmartphoneController:
             self.device_presets[device_id] = copy.deepcopy(self.config.presets)
         return self.device_presets[device_id]
 
+    def get_device_status(self, device_id: str) -> Dict[str, Any]:
+        """Consulta GET /status no Cam-App sob demanda (usado para telemetria térmica/bateria)."""
+        if self.dry_run:
+            info = dict(self.device_info.get(device_id, {"status": "online"}))
+            info.setdefault("device_temp_c", 32.5)
+            info.setdefault("battery_level_pct", 95)
+            return info
+
+        status_url = f"{self._get_base_url(device_id)}/status"
+        try:
+            resp = self.session.get(status_url, timeout=self.config.timeout_sec)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    self.device_info[device_id] = data
+                    return data
+        except Exception as exc:
+            logger.debug(f"[{self.device_names.get(device_id, device_id)}] Falha em GET /status: {exc}")
+        return dict(self.device_info.get(device_id, {}))
+
+    def _audit_metadata_for_convergence(
+        self,
+        preset_name: str,
+        requested_settings: Dict[str, Any],
+        metadata: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Avalia os critérios de convergência ativa do Bloco A1 usando as tolerâncias configuradas."""
+        return audit_camera_parameters(
+            preset_name=preset_name,
+            requested_settings=requested_settings,
+            effective_metadata=metadata,
+            focus_tol_diopters=self.config.focus_tolerance_diopters,
+            iso_tol=self.config.iso_tolerance,
+            focus_tol_pct=self.config.focus_tolerance_pct,
+            exposure_tol_pct=self.config.exposure_tolerance_pct,
+            check_manual_3a_off=True,
+            check_auto_3a_converged=True,
+        )
+
+    def wait_for_camera_convergence(
+        self,
+        device_id: str,
+        preset_name: str,
+        flush_frames: Optional[int] = None,
+        requested_override: Optional[Dict[str, Any]] = None,
+        transition_start_t: Optional[float] = None,
+    ) -> ConvergenceResult:
+        """Executa descarte de buffer (flush) e barreira ativa de estabilização via X-Camera-Metadata.
+
+        Args:
+            device_id: IP/ID do smartphone no Cam-App.
+            preset_name: 'auto' ou 'manual_calibrado'.
+            flush_frames: Número de capturas iniciais a descartar sem salvar em disco.
+                Se None, usa self.config.transition_flush_frames.
+            requested_override: Parâmetros solicitados para auditoria (default: applied_settings ou preset).
+            transition_start_t: Timestamp perf_counter do início do POST /config para medir transition_elapsed_ms.
+        """
+        device_label = self.device_names.get(device_id, device_id)
+        t_start = transition_start_t if transition_start_t is not None else time.perf_counter()
+        presets = self.get_device_presets(device_id)
+        requested = (
+            dict(requested_override)
+            if requested_override is not None
+            else dict(self.last_applied_settings.get(device_id) or presets.get(preset_name, {}))
+        )
+
+        n_flush = self.config.transition_flush_frames if flush_frames is None else max(0, int(flush_frames))
+        max_conv_retries = max(1, int(self.config.max_convergence_retries))
+        retry_delay = max(0.0, float(self.config.retry_delay_sec))
+
+        if self.dry_run:
+            sim_meta = _build_simulated_metadata(requested, preset_name)
+            audit = self._audit_metadata_for_convergence(preset_name, requested, sim_meta)
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            res = ConvergenceResult(
+                preset_name=preset_name,
+                converged=bool(audit["compliant"]),
+                frame=None,
+                raw_jpeg_bytes=None,
+                metadata=sim_meta,
+                flush_frames_discarded=n_flush,
+                convergence_retries=0,
+                transition_elapsed_ms=elapsed_ms,
+                audit=audit,
+                audit_passed=bool(audit["compliant"]),
+                quality_flags=[] if audit["compliant"] else ["CONVERGENCE_TIMEOUT"],
+            )
+            self.last_telemetry[device_id] = sim_meta
+            self.last_transition_telemetry[device_id] = res.telemetry_dict()
+            return res
+
+        # 1. Descarte explícito de transição (Buffer Flush) sem gravar em disco
+        discarded = 0
+        for flush_idx in range(n_flush):
+            f_img, f_bytes, _ = self._capture_raw(device_id)
+            if f_img is not None and f_bytes is not None:
+                discarded += 1
+            else:
+                logger.warning(
+                    f"[{device_label}] Falha ao descartar frame de flush {flush_idx + 1}/{n_flush} ({preset_name})."
+                )
+
+        # 2. Barreira ativa de estabilização por X-Camera-Metadata
+        last_frame: Optional[np.ndarray] = None
+        last_bytes: Optional[bytes] = None
+        last_meta: Dict[str, Any] = {}
+        last_audit: Dict[str, Any] = {
+            "compliant": False,
+            "audit_passed": False,
+            "null_fields": [],
+            "divergences": {"capture": {"error": "no_frame_captured"}},
+            "lens_moving": False,
+        }
+        retries_used = 0
+
+        for attempt in range(max_conv_retries):
+            frame, raw_bytes, meta = self._capture_raw(device_id)
+            if frame is not None and raw_bytes is not None:
+                meta["preset"] = preset_name
+                last_frame = frame
+                last_bytes = raw_bytes
+                last_meta = meta
+                audit = self._audit_metadata_for_convergence(preset_name, requested, meta)
+                last_audit = audit
+
+                if audit["compliant"]:
+                    elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+                    res = ConvergenceResult(
+                        preset_name=preset_name,
+                        converged=True,
+                        frame=frame,
+                        raw_jpeg_bytes=raw_bytes,
+                        metadata=meta,
+                        flush_frames_discarded=discarded,
+                        convergence_retries=retries_used,
+                        transition_elapsed_ms=elapsed_ms,
+                        audit=audit,
+                        audit_passed=True,
+                        quality_flags=[],
+                    )
+                    self.last_telemetry[device_id] = meta
+                    self.last_transition_telemetry[device_id] = res.telemetry_dict()
+                    logger.debug(
+                        f"[{device_label}] Convergência ({preset_name}) atingida | "
+                        f"flush={discarded}, retries={retries_used}, elapsed={elapsed_ms:.1f} ms"
+                    )
+                    return res
+
+                logger.debug(
+                    f"[{device_label}] Tentativa de convergência {attempt + 1}/{max_conv_retries} "
+                    f"({preset_name}) pendente | divergências={audit['divergences']} | nulos={audit['null_fields']}"
+                )
+            else:
+                logger.warning(
+                    f"[{device_label}] Tentativa de convergência {attempt + 1}/{max_conv_retries} "
+                    f"({preset_name}) sem frame válido."
+                )
+
+            if attempt < max_conv_retries - 1:
+                retries_used += 1
+                if retry_delay > 0:
+                    time.sleep(retry_delay)
+
+        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+        logger.error(
+            f"[CONVERGENCE_TIMEOUT] [{device_label}] Preset '{preset_name}' não convergiu após "
+            f"{max_conv_retries} tentativas (flush={discarded}, elapsed={elapsed_ms:.1f} ms) | "
+            f"Solicitado={requested} | Recebido={last_meta} | "
+            f"Diff={last_audit.get('divergences')} | Nulos={last_audit.get('null_fields')}"
+        )
+        res = ConvergenceResult(
+            preset_name=preset_name,
+            converged=False,
+            frame=last_frame,
+            raw_jpeg_bytes=last_bytes,
+            metadata=last_meta,
+            flush_frames_discarded=discarded,
+            convergence_retries=retries_used,
+            transition_elapsed_ms=elapsed_ms,
+            audit=last_audit,
+            audit_passed=False,
+            quality_flags=["CONVERGENCE_TIMEOUT"],
+        )
+        if last_meta:
+            self.last_telemetry[device_id] = last_meta
+        self.last_transition_telemetry[device_id] = res.telemetry_dict()
+        return res
+
     def calibrate_manual_from_auto(
         self,
         device_id: Optional[str] = None,
         force: bool = False
     ) -> Dict[str, Dict[str, Any]]:
-        """Calibra os parâmetros de 'manual_calibrado' com base na leitura real do modo 'auto'.
+        """Calibra os parâmetros de 'manual_calibrado' com base na leitura convergida do modo 'auto'.
 
         Fluxo:
-          1. Aplica o preset 'auto' no Cam-App e aguarda acomodação do 3A (AF/AE/AWB).
-          2. Realiza uma captura de referência em GET /capture e extrai do X-Camera-Metadata:
+          1. Aplica o preset 'auto' no Cam-App com flush + barreira ativa wait_for_camera_convergence.
+          2. Extrai do X-Camera-Metadata convergido (lens_state=0):
              - lens_focus_distance (dioptrias)
              - sensor_sensitivity (ISO)
              - sensor_exposure_time (ns)
@@ -303,7 +520,7 @@ class SmartphoneController:
             logger.info(
                 f"[{device_label}] Calibrando 'manual_calibrado' a partir do modo 'auto'..."
             )
-            if not self.apply_preset("auto", device_id=dev):
+            if not self.apply_preset("auto", device_id=dev, run_convergence=True):
                 logger.warning(
                     f"[{device_label}] Falha ao aplicar modo 'auto' para calibração. "
                     f"Mantendo valores padrão de 'manual_calibrado'."
@@ -312,19 +529,22 @@ class SmartphoneController:
                 continue
 
             if self.dry_run:
-                sim_meta = _build_simulated_metadata(presets["auto"], "auto")
+                sim_meta = self.last_telemetry.get(dev) or _build_simulated_metadata(presets["auto"], "auto")
                 focus_d = float(sim_meta["lens_focus_distance"])
                 iso_val = int(sim_meta["sensor_sensitivity"])
                 exp_ns = int(sim_meta["sensor_exposure_time"])
             else:
-                _, raw_bytes, meta = self._capture_raw(dev)
-                if not raw_bytes or not meta:
-                    logger.warning(
-                        f"[{device_label}] Falha ao capturar frame de referência no modo 'auto'. "
-                        f"Mantendo valores de fallback em 'manual_calibrado'."
-                    )
-                    calibrated_by_device[dev] = copy.deepcopy(manual_cfg)
-                    continue
+                pending = self._pending_converged_capture.pop(dev, None)
+                meta = pending.metadata if (pending and pending.metadata) else None
+                if not meta:
+                    _, raw_bytes, meta = self._capture_raw(dev)
+                    if not raw_bytes or not meta:
+                        logger.warning(
+                            f"[{device_label}] Falha ao capturar frame de referência no modo 'auto'. "
+                            f"Mantendo valores de fallback em 'manual_calibrado'."
+                        )
+                        calibrated_by_device[dev] = copy.deepcopy(manual_cfg)
+                        continue
 
                 focus_d = float(
                     meta.get("lens_focus_distance", meta.get("focus_distance", manual_cfg.get("focus_distance", 0.0)))
@@ -361,10 +581,20 @@ class SmartphoneController:
             return self.apply_preset(preset_name, device_id=device_id)
         return True
 
-    def apply_preset(self, preset_name: str, device_id: Optional[str] = None) -> bool:
-        """Envia os parâmetros do preset ('auto' ou 'manual_calibrado') via POST /config."""
+    def apply_preset(
+        self,
+        preset_name: str,
+        device_id: Optional[str] = None,
+        run_convergence: bool = True,
+    ) -> bool:
+        """Envia POST /config, executa flush de transição e barreira ativa de convergência."""
         targets = [device_id] if device_id else self.connected_devices
         success = True
+        settle_sec = (
+            self.config.auto_3a_settle_sec
+            if preset_name == "auto"
+            else self.config.manual_settle_sec
+        )
 
         for dev in targets:
             device_label = self.device_names.get(dev, dev)
@@ -380,11 +610,23 @@ class SmartphoneController:
             raw_params = presets[preset_name]
             payload = _to_config_payload(raw_params)
             logger.info(f"Aplicando configuração '{preset_name}' em {device_label}: {payload}")
+            t_start = time.perf_counter()
+            self._pending_converged_capture.pop(dev, None)
 
             if self.dry_run:
                 self.current_presets[dev] = preset_name
                 self.last_applied_settings[dev] = dict(payload)
-                self.last_telemetry[dev] = _build_simulated_metadata(payload, preset_name)
+                if run_convergence:
+                    conv = self.wait_for_camera_convergence(
+                        dev,
+                        preset_name,
+                        flush_frames=self.config.transition_flush_frames,
+                        requested_override=payload,
+                        transition_start_t=t_start,
+                    )
+                    self._pending_converged_capture[dev] = conv
+                else:
+                    self.last_telemetry[dev] = _build_simulated_metadata(payload, preset_name)
                 continue
 
             if self._post_config_with_retry(dev, payload):
@@ -393,19 +635,23 @@ class SmartphoneController:
                     f"Configuração '{preset_name}' aplicada em {device_label} "
                     f"(applied_settings={self.last_applied_settings.get(dev)})"
                 )
+                if settle_sec > 0:
+                    logger.info(
+                        f"Aguardando {settle_sec:.2f}s para acomodação ({preset_name}) da lente (VCM) / sensor..."
+                    )
+                    time.sleep(settle_sec)
+
+                if run_convergence:
+                    conv = self.wait_for_camera_convergence(
+                        dev,
+                        preset_name,
+                        flush_frames=self.config.transition_flush_frames,
+                        requested_override=self.last_applied_settings.get(dev) or payload,
+                        transition_start_t=t_start,
+                    )
+                    self._pending_converged_capture[dev] = conv
             else:
                 success = False
-
-        settle_sec = (
-            self.config.auto_3a_settle_sec
-            if preset_name == "auto"
-            else self.config.manual_settle_sec
-        )
-        if not self.dry_run and settle_sec > 0:
-            logger.info(
-                f"Aguardando {settle_sec:.2f}s para acomodação ({preset_name}) da lente (VCM) / sensor..."
-            )
-            time.sleep(settle_sec)
 
         return success
 
@@ -493,9 +739,11 @@ class SmartphoneController:
         self,
         device_id: str,
         target_dir: Path,
-        target_filename: str
+        target_filename: str,
+        use_cached_converged: bool = True,
+        require_convergence: bool = True,
     ) -> Optional[Path]:
-        """Captura foto via GET /capture no Cam-App, extrai X-Camera-Metadata e salva os bytes JPEG."""
+        """Captura foto convergida via GET /capture no Cam-App, extrai X-Camera-Metadata e salva os bytes JPEG."""
         device_label = self.device_names.get(device_id, device_id)
         target_dir.mkdir(parents=True, exist_ok=True)
         final_path = target_dir / target_filename
@@ -505,10 +753,20 @@ class SmartphoneController:
             f"[Cam-App] Capturando foto ({active_preset}) com {device_label} -> {final_path}"
         )
 
+        pending = self._pending_converged_capture.pop(device_id, None) if use_cached_converged else None
+        if pending is not None and pending.preset_name != active_preset:
+            pending = None
+
         if self.dry_run:
             presets = self.get_device_presets(device_id)
             params = presets.get(active_preset, {})
-            sim_meta = _build_simulated_metadata(params, active_preset)
+            if pending is not None:
+                sim_meta = pending.metadata
+                self.last_transition_telemetry[device_id] = pending.telemetry_dict()
+            else:
+                conv = self.wait_for_camera_convergence(device_id, active_preset, flush_frames=0)
+                sim_meta = conv.metadata
+                self.last_transition_telemetry[device_id] = conv.telemetry_dict()
             self.last_telemetry[device_id] = sim_meta
             extra = (
                 f"Preset: {active_preset} | Mode: {params.get('control_mode', 'auto')} | "
@@ -518,7 +776,27 @@ class SmartphoneController:
             _create_simulated_image(final_path, device_label, target_filename, extra_text=extra)
             return final_path
 
-        frame, raw_jpeg_bytes, metadata = self._capture_raw(device_id)
+        if pending is not None and pending.frame is not None and pending.raw_jpeg_bytes is not None:
+            frame = pending.frame
+            raw_jpeg_bytes = pending.raw_jpeg_bytes
+            metadata = pending.metadata
+            self.last_transition_telemetry[device_id] = pending.telemetry_dict()
+        elif require_convergence:
+            conv = self.wait_for_camera_convergence(device_id, active_preset, flush_frames=0)
+            frame = conv.frame
+            raw_jpeg_bytes = conv.raw_jpeg_bytes
+            metadata = conv.metadata
+            self.last_transition_telemetry[device_id] = conv.telemetry_dict()
+        else:
+            frame, raw_jpeg_bytes, metadata = self._capture_raw(device_id)
+            self.last_transition_telemetry[device_id] = {
+                "flush_frames_discarded": 0,
+                "convergence_retries": 0,
+                "transition_elapsed_ms": metadata.get("capture_latency_ms", 0.0),
+                "audit_passed": metadata.get("lens_state") == 0,
+                "quality_flags": [],
+            }
+
         if frame is not None and raw_jpeg_bytes is not None:
             metadata["preset"] = active_preset
             self.last_telemetry[device_id] = metadata
@@ -529,10 +807,12 @@ class SmartphoneController:
                 )
 
             final_path.write_bytes(raw_jpeg_bytes)
+            trans_tel = self.last_transition_telemetry.get(device_id, {})
             logger.info(
                 f"Foto salva ({len(raw_jpeg_bytes)} bytes) | Preset: {active_preset} | "
                 f"Foco: {metadata.get('lens_focus_distance')} D | ISO: {metadata.get('sensor_sensitivity')} | "
-                f"Exp: {metadata.get('exposure_time_ms')} ms | Latência: {metadata.get('capture_latency_ms')} ms"
+                f"Exp: {metadata.get('exposure_time_ms')} ms | Flush: {trans_tel.get('flush_frames_discarded', 0)} | "
+                f"Retries: {trans_tel.get('convergence_retries', 0)} | Audit: {trans_tel.get('audit_passed')}"
             )
             return final_path
 
@@ -541,6 +821,21 @@ class SmartphoneController:
     def get_last_telemetry(self, device_id: str) -> Optional[Dict[str, Any]]:
         """Retorna o dicionário completo de metadados (X-Camera-Metadata) da última captura."""
         return self.last_telemetry.get(device_id)
+
+    def get_last_transition_telemetry(self, device_id: str) -> Dict[str, Any]:
+        """Retorna a telemetria de sincronismo/transição (Bloco A1) da última captura."""
+        return dict(
+            self.last_transition_telemetry.get(
+                device_id,
+                {
+                    "flush_frames_discarded": 0,
+                    "convergence_retries": 0,
+                    "transition_elapsed_ms": 0.0,
+                    "audit_passed": True,
+                    "quality_flags": [],
+                },
+            )
+        )
 
     def get_last_applied_settings(self, device_id: str) -> Optional[Dict[str, Any]]:
         """Retorna o applied_settings retornado pelo Cam-App no último POST /config."""

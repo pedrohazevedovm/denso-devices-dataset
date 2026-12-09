@@ -135,6 +135,60 @@ def generate_charuco_board_files(
     return img_path, spec_path
 
 
+def compute_focal_plane_distance_mm(focus_distance_diopters: Optional[float]) -> Optional[float]:
+    """Calcula a distância teórica do plano focal (mm) a partir da dioptria: d_focal = 1000 / D."""
+    if focus_distance_diopters is None:
+        return None
+    d_val = float(focus_distance_diopters)
+    if d_val <= 1e-6:
+        return None
+    return round(1000.0 / d_val, 4)
+
+
+def resolve_dome_radius_for_focus(
+    configured_d0_mm: float,
+    focus_distance_diopters: Optional[float],
+    align_dome_radius_to_focus: bool = True,
+    mismatch_warn_mm: float = 20.0,
+) -> Tuple[float, Dict[str, Any]]:
+    """Alinha (ou diagnostica) o raio d0 da abóbada esférica em relação ao plano focal travado (Bloco A2)."""
+    cfg_d0 = float(configured_d0_mm)
+    focal_mm = compute_focal_plane_distance_mm(focus_distance_diopters)
+    if focal_mm is None:
+        return cfg_d0, {
+            "configured_d0_mm": round(cfg_d0, 4),
+            "focus_distance_diopters": focus_distance_diopters,
+            "focal_plane_mm": None,
+            "mismatch_mm": None,
+            "mismatch_warn_threshold_mm": float(mismatch_warn_mm),
+            "mismatch_warning": False,
+            "align_dome_radius_to_focus": bool(align_dome_radius_to_focus),
+            "adjusted": False,
+            "effective_d0_mm": round(cfg_d0, 4),
+        }
+
+    mismatch_mm = abs(cfg_d0 - focal_mm)
+    mismatch_warn = bool(mismatch_mm > float(mismatch_warn_mm))
+    if align_dome_radius_to_focus:
+        effective_d0 = focal_mm
+        adjusted = bool(mismatch_mm > 1e-3)
+    else:
+        effective_d0 = cfg_d0
+        adjusted = False
+
+    return float(effective_d0), {
+        "configured_d0_mm": round(cfg_d0, 4),
+        "focus_distance_diopters": round(float(focus_distance_diopters), 6),  # type: ignore[arg-type]
+        "focal_plane_mm": round(focal_mm, 4),
+        "mismatch_mm": round(mismatch_mm, 4),
+        "mismatch_warn_threshold_mm": float(mismatch_warn_mm),
+        "mismatch_warning": mismatch_warn,
+        "align_dome_radius_to_focus": bool(align_dome_radius_to_focus),
+        "adjusted": adjusted,
+        "effective_d0_mm": round(float(effective_d0), 4),
+    }
+
+
 class SphericalDomeGenerator:
     """Gerador das 24 poses da Abóbada Esférica Centrada no Alvo (Target-Centered Spherical Dome) em SE(3)."""
 

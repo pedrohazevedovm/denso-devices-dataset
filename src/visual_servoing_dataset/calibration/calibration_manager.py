@@ -22,18 +22,21 @@ from ..robot.kinematics import (
 )
 from ..schemas import CalibrationProfileDocument
 from ..smartphone.phone_controller import SmartphoneController
+from ..smartphone.thermal_manager import ThermalManager
 from ..utils.logger import console, logger
 from .calibration_generator import (
     CalibrationDomePose,
     CharucoBoardSpec,
     SphericalDomeGenerator,
     build_charuco_board,
+    resolve_dome_radius_for_focus,
 )
 from .calibration_solver import (
     CharucoCalibrationSolver,
     CharucoCenteringMeasurement,
     CharucoFrameDetection,
     ImageRectifier,
+    format_calibration_report_markdown,
 )
 
 
@@ -68,6 +71,10 @@ class CalibrationManager:
             min_charuco_corners=self.cal_cfg.min_charuco_corners,
             hand_eye_method=self.cal_cfg.hand_eye_method,
             num_distortion_coeffs=self.cal_cfg.num_distortion_coeffs,
+            fix_aspect_ratio=self.cal_cfg.fix_aspect_ratio,
+            max_view_rmse_px=self.cal_cfg.max_view_rmse_px,
+            max_accepted_reprojection_rmse_px=self.cal_cfg.max_accepted_reprojection_rmse_px,
+            max_accepted_hand_eye_rmse_mm=self.cal_cfg.max_accepted_hand_eye_rmse_mm,
         )
 
     def auto_center_charuco(
@@ -169,6 +176,8 @@ class CalibrationManager:
                         device_id=primary_dev,
                         target_dir=center_dir,
                         target_filename=raw_img_path.name,
+                        use_cached_converged=False,
+                        require_convergence=True,
                     )
                     if not saved or not saved.exists():
                         logger.warning(f"[Auto-Center] Falha ao capturar foto na iteração {iteration}.")
@@ -319,8 +328,9 @@ class CalibrationManager:
         verify_poses: bool = False,
         output_profile_path: Optional[Path] = None,
         synthetic_noise_px: float = 0.15,
+        skip_warmup: bool = False,
     ) -> Tuple[CalibrationProfileDocument, Path]:
-        """Executa a Fase 0 completa (24 poses na abóbada esférica em modo manual_calibrado + Solver 2 em 1)."""
+        """Executa a Fase 0 completa (Warm-up + 24 poses na abóbada em manual_calibrado + Solver 2 em 1 + Gate 2)."""
         console.rule("[bold magenta]Fase 0: Calibração Automatizada '2 em 1' (Intrínsecos + Hand-Eye ChArUco)[/bold magenta]")
 
         calib_session_dir = Path(self.cal_cfg.output_dir) / self.cal_cfg.calibration_id
@@ -331,6 +341,7 @@ class CalibrationManager:
 
         robot = DensoRobotController(self.config.robot, dry_run=self.config.dry_run)
         phone = SmartphoneController(self.config.smartphone, dry_run=self.config.dry_run)
+        thermal_mgr = ThermalManager(self.config.thermal, dry_run=self.config.dry_run)
 
         if not robot.connect():
             raise RuntimeError("Falha ao conectar com o robô DENSO VS-050 na Fase 0.")
@@ -339,6 +350,17 @@ class CalibrationManager:
             raise RuntimeError("Falha ao conectar com o Cam-App Android na Fase 0.")
 
         try:
+            primary_dev = phone.connected_devices[0]
+            # ------------------------------------------------------------------
+            # Passo 0 (Bloco A3): Rotina de Warm-Up Térmico
+            # ------------------------------------------------------------------
+            thermal_session = thermal_mgr.run_warmup(
+                phone=phone,
+                device_id=primary_dev,
+                target_preset="manual_calibrado",
+                skip_warmup=skip_warmup,
+            )
+
             # ------------------------------------------------------------------
             # Passo 1: Posicionar/ler pose inicial central P_{cal,0} sobre o ChArUco
             # ------------------------------------------------------------------
@@ -359,22 +381,45 @@ class CalibrationManager:
                 )
 
             # ------------------------------------------------------------------
-            # Passo 2: Disparar captura 'auto' em P_{cal,0} e travar 'manual_calibrado'
+            # Passo 2: Disparar captura 'auto' convergida em P_{cal,0} e travar 'manual_calibrado'
             # ------------------------------------------------------------------
             logger.info("Calibrando foco, ISO e exposição a partir do modo 'auto' em P_cal,0 e travando 'manual_calibrado'...")
             calibrated_map = phone.calibrate_manual_from_auto(force=True)
-            primary_dev = phone.connected_devices[0]
-            phone.apply_preset("manual_calibrado", device_id=primary_dev)
+            phone.apply_preset("manual_calibrado", device_id=primary_dev, run_convergence=True)
             locked_cfg = calibrated_map.get(
                 primary_dev,
                 phone.get_device_presets(primary_dev).get("manual_calibrado", {}),
             )
 
             # ------------------------------------------------------------------
+            # Passo 2B (Bloco A2): Alinhar d0 da abóbada ao plano focal travado
+            # ------------------------------------------------------------------
+            locked_focus_d = float(locked_cfg.get("focus_distance", 1.8622))
+            effective_d0_mm, dome_focus_alignment = resolve_dome_radius_for_focus(
+                configured_d0_mm=self.cal_cfg.d0_mm,
+                focus_distance_diopters=locked_focus_d,
+                align_dome_radius_to_focus=self.cal_cfg.align_dome_radius_to_focus,
+                mismatch_warn_mm=self.cal_cfg.focus_distance_mismatch_warn_mm,
+            )
+            if dome_focus_alignment["mismatch_warning"]:
+                logger.warning(
+                    f"[Bloco A2 - Alinhamento Focal] d0 configurado ({self.cal_cfg.d0_mm:.1f} mm) diverge "
+                    f"{dome_focus_alignment['mismatch_mm']:.1f} mm do plano focal teórico "
+                    f"({dome_focus_alignment['focal_plane_mm']:.1f} mm para {locked_focus_d:.4f} D; "
+                    f"limiar={self.cal_cfg.focus_distance_mismatch_warn_mm:.1f} mm)."
+                )
+            if dome_focus_alignment["adjusted"]:
+                logger.info(
+                    f"[Bloco A2 - Alinhamento Focal] Ajustando raio da abóbada d0: "
+                    f"{self.cal_cfg.d0_mm:.1f} mm -> {effective_d0_mm:.1f} mm."
+                )
+            self.dome_generator.d0_mm = effective_d0_mm
+
+            # ------------------------------------------------------------------
             # Passo 3: Gerar as 24 poses da Abóbada Esférica Centrada no Alvo
             # ------------------------------------------------------------------
             dome_poses, t_b_pivot = self.dome_generator.generate_dome_poses(measured_p0)
-            logger.info(f"Geradas {len(dome_poses)} poses na Abóbada Esférica (3 blocos de 8 poses).")
+            logger.info(f"Geradas {len(dome_poses)} poses na Abóbada Esférica (d0 efetivo={effective_d0_mm:.1f} mm).")
 
             # ------------------------------------------------------------------
             # Passo 4: Coleta das 24 poses estritamente em 'manual_calibrado'
@@ -465,15 +510,27 @@ class CalibrationManager:
                         save_img_path=img_path,
                         debug_img_path=debug_path,
                     )
+                    frame_meta: Dict[str, Any] = {"lens_state": 0}
+                    trans_tel = {
+                        "flush_frames_discarded": 0,
+                        "convergence_retries": 0,
+                        "transition_elapsed_ms": 0.0,
+                        "audit_passed": True,
+                        "quality_flags": [],
+                    }
                 else:
                     saved = phone.capture_and_save_photo(
                         device_id=primary_dev,
                         target_dir=images_dir,
                         target_filename=dp.filename,
+                        use_cached_converged=False,
+                        require_convergence=True,
                     )
                     if not saved or not saved.exists():
                         logger.warning(f"Falha ao capturar imagem em {dp.pose_id}.")
                         continue
+                    frame_meta = phone.get_last_telemetry(primary_dev) or {}
+                    trans_tel = phone.get_last_transition_telemetry(primary_dev)
                     img_bgr = cv2.imread(str(saved), cv2.IMREAD_COLOR)
                     if img_bgr is None:
                         logger.warning(f"Imagem corrompida em {saved}.")
@@ -489,7 +546,7 @@ class CalibrationManager:
                     if det.valid:
                         logger.info(
                             f"[ChArUco OK] {dp.pose_id}: {det.corners_count} cantos internos detectados "
-                            f"(debug salvo em {debug_path.name})."
+                            f"(lens_state={frame_meta.get('lens_state')}, debug={debug_path.name})."
                         )
                     else:
                         logger.warning(
@@ -501,6 +558,19 @@ class CalibrationManager:
                 drift_mm, drift_deg = compute_pose_error(
                     pose_before, pose_after, euler_convention=self.euler_convention
                 )
+                det.lens_state = (
+                    int(frame_meta["lens_state"])
+                    if frame_meta.get("lens_state") is not None
+                    else None
+                )
+                det.inter_capture_drift_mm = round(drift_mm, 6)
+
+                thermal_sample = thermal_mgr.sample_telemetry(
+                    phone=phone,
+                    device_id=primary_dev,
+                    extra_metadata=frame_meta,
+                    query_status=False,
+                )
 
                 detections.append(det)
                 pose_records.append({
@@ -509,6 +579,11 @@ class CalibrationManager:
                     "pose_measured_after": [round(float(v), 6) for v in pose_after.to_list()],
                     "inter_capture_drift_mm": round(drift_mm, 6),
                     "inter_capture_drift_deg": round(drift_deg, 6),
+                    "lens_state": det.lens_state,
+                    "transition_telemetry": trans_tel,
+                    "device_temp_c": thermal_sample.get("device_temp_c"),
+                    "battery_level_pct": thermal_sample.get("battery_level_pct"),
+                    "elapsed_session_sec": thermal_sample.get("elapsed_session_sec"),
                     "charuco_valid": det.valid,
                     "charuco_corners_count": det.corners_count,
                     "rejection_reason": det.rejection_reason,
@@ -559,6 +634,9 @@ class CalibrationManager:
                     "distortion_model": solution.distortion_model,
                     "distortion_coeffs": [round(float(c), 8) for c in solution.distortion_coeffs],
                     "camera2_initial_guess_used": solution.camera2_initial_guess_used,
+                    "fix_aspect_ratio_used": solution.fix_aspect_ratio_used,
+                    "unconstrained_fx_fy_ratio": solution.unconstrained_fx_fy_ratio,
+                    "std_deviations_intrinsics": solution.std_deviations_intrinsics,
                     "reprojection_rmse_px": solution.reprojection_rmse_px,
                     "per_view_reprojection_rmse_px": solution.per_view_reprojection_rmse_px,
                 },
@@ -582,6 +660,11 @@ class CalibrationManager:
                         "alternative_methods_comparison": solution.alternative_methods_comparison,
                     },
                 },
+                per_view_diagnostics=solution.per_view_diagnostics,
+                gate_2_status=solution.gate_2_status,
+                dome_focus_alignment=dome_focus_alignment,
+                thermal_session=thermal_session,
+                charuco_plate_thickness_m=self.cal_cfg.charuco_plate_thickness_m,
             )
 
             # Salvar calibration_profile.json na pasta da calibração e no caminho configurado
@@ -591,6 +674,13 @@ class CalibrationManager:
 
             with open(calib_session_dir / "dome_poses_log.json", "w", encoding="utf-8") as f:
                 json.dump(pose_records, f, indent=2, ensure_ascii=False)
+
+            # Salvar calibration_report.md (Bloco A2)
+            cal_report_path = calib_session_dir / "calibration_report.md"
+            cal_report_path.write_text(
+                format_calibration_report_markdown(profile_doc.to_dict()),
+                encoding="utf-8",
+            )
 
             final_profile_path = (
                 Path(output_profile_path)
@@ -608,10 +698,16 @@ class CalibrationManager:
 
             console.rule("[bold green]Relatório da Calibração '2 em 1' (Fase 0)[/bold green]")
             logger.info(f"Vistas válidas aprovadas: {solution.valid_poses_count}/24")
-            logger.info(f"RMSE de Reprojeção Intrínseca: {solution.reprojection_rmse_px:.4f} px")
             logger.info(
-                f"fx={solution.k_matrix[0, 0]:.2f}, fy={solution.k_matrix[1, 1]:.2f}, "
-                f"cx={solution.k_matrix[0, 2]:.2f}, cy={solution.k_matrix[1, 2]:.2f}"
+                f"RMSE de Reprojeção Intrínseca: {solution.reprojection_rmse_px:.4f} px | "
+                f"FIX_ASPECT_RATIO={solution.fix_aspect_ratio_used} "
+                f"(fx/fy livre={solution.unconstrained_fx_fy_ratio})"
+            )
+            logger.info(
+                f"fx={solution.k_matrix[0, 0]:.2f} (±{solution.std_deviations_intrinsics.get('fx')}), "
+                f"fy={solution.k_matrix[1, 1]:.2f} (±{solution.std_deviations_intrinsics.get('fy')}), "
+                f"cx={solution.k_matrix[0, 2]:.2f} (±{solution.std_deviations_intrinsics.get('cx')}), "
+                f"cy={solution.k_matrix[1, 2]:.2f} (±{solution.std_deviations_intrinsics.get('cy')})"
             )
             logger.info(f"Distorção ({solution.distortion_model}): {[round(float(x), 5) for x in solution.distortion_coeffs]}")
             logger.info(
@@ -619,6 +715,26 @@ class CalibrationManager:
                 f"RMSE Translação = {solution.board_translation_rmse_mm:.4f} mm | "
                 f"RMSE Rotação = {solution.board_rotation_rmse_deg:.4f}°"
             )
+            g2 = solution.gate_2_status
+            if g2["passed"]:
+                logger.info("[bold green]Gate 2: APROVADO[/bold green] (pronto para coleta oficial).")
+            else:
+                logger.warning(f"[bold red]Gate 2: REPROVADO[/bold red] — Motivos: {'; '.join(g2['reasons'])}")
+
+            worst5 = sorted(
+                solution.per_view_diagnostics,
+                key=lambda x: float(x["reprojection_rmse_px"]),
+                reverse=True,
+            )[:5]
+            if worst5:
+                ranking_str = " | ".join(
+                    f"{v['pose_id']}={v['reprojection_rmse_px']:.3f}px"
+                    f"{' [OUTLIER]' if v['is_outlier'] else ''}"
+                    for v in worst5
+                )
+                logger.info(f"Top-5 Piores Vistas: {ranking_str}")
+
+            logger.info(f"Relatório da Fase 0 salvo em: {cal_report_path.resolve()}")
             logger.info(f"Perfil de calibração salvo em: {final_profile_path.resolve()}")
 
             return profile_doc, final_profile_path

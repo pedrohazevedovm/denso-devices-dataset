@@ -6,11 +6,18 @@ Sistema em Python para automação da calibração câmera/Hand-Eye e captura de
 
 ## 🌟 Principais Funcionalidades
 
-- **Fase 0 — Calibração Automatizada "2 em 1" via ChArUco (`calibration/`)**:
+- **Fase 0 — Calibração Automatizada "2 em 1" via ChArUco (`calibration/`) — Bloco A2**:
   - **Centralização e Paralelismo Automático em $P_{\text{cal},0}$ (`--center-charuco`)**: Malha fechada visual usando o marcador central **`ID = 8`** (com escala métrica $\text{mm/px}$ direta) e equalização de perímetros das extremidades (`15, 16` vs `0, 1` e Topo vs Base) para garantir centralização e paralelismo mesmo ao trocar o smartphone no suporte.
-  - **Abóbada Esférica Centrada no Alvo (`calibration_generator.py`)**: Geração de 24 poses de calibração em $SE(3)$ orbitando o pivô virtual no centro do tabuleiro ChArUco (${}^B T_{\text{pivot}}$), mantendo $+Z_T$ apontado para o centro do tabuleiro em 3 blocos de 8 poses (Anel Interno de desacoplamento focal, Anel Externo de excitação Hand-Eye 6D e Varredura de Borda/Canto para distorção radial/tangencial).
-  - **Solucionador Conjunto (`calibration_solver.py`)**: Detecção subpixel de cantos (`cv2.aruco.CharucoDetector`), calibração intrínseca ($K, D$ via `cv2.calibrateCamera` com chute inicial opcional da API `Camera2`), estimação de pose por vista (`cv2.solvePnP`), calibração **Hand-Eye** ($AX = XB \Rightarrow {}^T T_C$ via `cv2.calibrateHandEye`) e validação cruzada da invariância da pose do tabuleiro na base (${}^B T_M$).
-  - **Retificação por LUT e Homografia Planar Ground-Truth**: Retificação rápida (`ImageRectifier` via `cv2.initUndistortRectifyMap` + `cv2.remap`) e cálculo da homografia teórica induzida pelo plano ($H_{\text{gt}} = K_{\text{rect}} (R_{\text{rel}} - \frac{t_{\text{rel}} n_0^T}{d_0}) K_{\text{rect}}^{-1}$).
+  - **Alinhamento Focal Automático ($d_0 \leftrightarrow 1000 / D$) e Abóbada Esférica (`calibration_generator.py`)**: Ajusta ou alerta divergências entre $d_0$ configurado e o plano focal travado ($1000 / \text{focus\_distance\_diopters}$) antes de gerar as 24 poses em $SE(3)$ orbitando o pivô no centro do tabuleiro (${}^B T_{\text{pivot}}$).
+  - **Solucionador Conjunto (`calibration_solver.py`)**: Detecção subpixel de cantos (`cv2.aruco.CharucoDetector`), calibração intrínseca via **`cv2.calibrateCameraExtended`** com `CALIB_FIX_ASPECT_RATIO` (mais diagnóstico `unconstrained_fx_fy_ratio`), extração de `perViewErrors` e `stdDeviationsIntrinsics`, `per_view_diagnostics`, calibração **Hand-Eye** ($AX = XB \Rightarrow {}^T T_C$), relatório `calibration_report.md` (Top-5 piores vistas) e avaliação automática **Gate 2** ($\le 0{,}60\text{ px}$ e $\le 4{,}5\text{ mm}$).
+  - **Retificação por LUT e Orçamento de Incerteza Monte Carlo (`uncertainty.py`) — Bloco A5**: Retificação rápida (`ImageRectifier`) e cálculo de homografia nominal retificada $H_{\text{ref}\to\text{cur}}$ com compensação de espessura de placa ($d_{1,\text{cena}} = d_{1,\text{charuco}} - \Delta e$) e propagação Monte Carlo vetorizada ($M = 1000$) em $\mathfrak{se}(3)$ para `H_gt_corner_sigma_px`, `H_gt_corner_mean_rmse_px` e `H_gt_corner_p95_px` (gravando explicitamente `null` quando `global_homography_valid == false`).
+
+- **Sincronismo Ativo de Câmera (`phone_controller.py`) e Controle Térmico (`thermal_manager.py`) — Blocos A1 e A3**:
+  - **Buffer Flush + Barreira Ativa (`wait_for_camera_convergence`)**: Descarta `transition_flush_frames` (padrão `2`) após todo `POST /config` e verifica ativamente `X-Camera-Metadata` (`lens_state == 0`, foco, ISO, exposição, 3A e OIS/EIS) antes de salvar nas Fases 0, 1 e 3, registrando `CONVERGENCE_TIMEOUT` caso exceda `max_convergence_retries` (`8`), além de suportar `capture_order_mode` (`auto_first`, `manual_first`, `alternating`).
+  - **Warm-Up Térmico e Telemetria (`thermal_manager.py`)**: Aquecimento configurável (`warmup_duration_sec: 600`, ignorável via `--skip-warmup` ou `--dry-run`) e registro de `device_temp_c`, `battery_level_pct` e `elapsed_session_sec` (via `/status`, `X-Camera-Metadata` ou fallback `adb shell dumpsys battery`).
+
+- **Caracterização Objetiva de Cenas (`scene_profiler.py`) — Bloco A4**:
+  - Calcula 8 famílias de métricas independentes de detectores/matchers sobre a ROI central de 80% de $P_0$ (`manual_calibrado` retificada): Entropia $H_I$, Contraste $C_{\text{RMS}}$, $\rho_{\text{corner}}$, $\rho_{\text{edge}}$ / $R_{\text{EC}}$, $E_{\text{HF}}$ / $V_{\text{Lap}}$, repetitividade $\rho_{\text{rep}}$ (Wiener-Khinchin), especularidade ($f_{\text{sat}}$, $I_{\text{HL}}$, $\Delta_{\text{NL}}$ multi-vista) e planicidade física, salvando `scene.json` e `scene_profile_report.md`.
 
 - **Cinemática Rigorosa em $SE(3)$ (`kinematics.py`)**:
   - Proibição de soma direta de offsets de Euler no referencial da base.
@@ -50,9 +57,10 @@ visual-servoing-dataset/
 │       ├── config.py                  # Dataclasses de configuração (validação e resolve_bounds por cena)
 │       ├── schemas.py                 # Esquemas de planos (SHA-256), calibração, lhs_balance_report e metadados
 │       ├── calibration/
-│       │   ├── calibration_generator.py # Geração do ChArUco PNG/JSON e Abóbada Esférica (24 poses)
-│       │   ├── calibration_solver.py    # CharucoDetector, calibrateCamera, calibrateHandEye, Rectifier, H_gt
-│       │   └── calibration_manager.py   # Orquestração da Fase 0, auto_center_charuco e calibration_profile.json
+│       │   ├── calibration_generator.py # Prancha ChArUco, alinhamento focal d0 e Abóbada Esférica (24 poses)
+│       │   ├── calibration_solver.py    # CharucoDetector, calibrateCameraExtended, Hand-Eye, Gate 2, calibration_report.md
+│       │   ├── calibration_manager.py   # Orquestração da Fase 0, warm-up, auto_center_charuco e calibration_profile.json
+│       │   └── uncertainty.py           # Bloco A5: Incerteza Monte Carlo em SE(3) para H_gt e uncertainty_report.md
 │       ├── robot/
 │       │   ├── denso_controller.py  # Wrapper da aether-rdk (controle cartesiano, juntas e OutRange seguro)
 │       │   ├── kinematics.py        # Conversões Pose <-> SE(3) 4x4, pós-multiplicação e inversa analítica
@@ -60,16 +68,19 @@ visual-servoing-dataset/
 │       │   ├── pose_generator.py    # Gerador das famílias P0..P7 e Latin Hypercube Sampling (P7)
 │       │   └── trajectories.py      # Adaptador de compatibilidade
 │       ├── smartphone/
-│       │   └── phone_controller.py  # Cliente HTTP Cam-App, extração X-Camera-Metadata e calibração P0
+│       │   ├── phone_controller.py  # Cliente HTTP Cam-App, buffer flush e wait_for_camera_convergence (Bloco A1)
+│       │   └── thermal_manager.py   # Bloco A3: Warm-up térmico e telemetria de temperatura/bateria (/status + ADB)
 │       ├── collector/
 │       │   ├── session_manager.py   # Fases 1 e 2 (explore-limits, generate-plan, verify-plan, analyze-plan)
-│       │   └── dataset_collector.py # Fase 3 (coleta pareada + retificação + H_gt + QA + CSV/JSON)
+│       │   ├── dataset_collector.py # Fase 3 (coleta pareada, capture_order_mode, retificação, A1/A3/A5, CSV/JSON)
+│       │   └── scene_profiler.py    # Bloco A4: 8 métricas objetivas de cena em ROI 80%, scene.json e pares controlados
 │       └── utils/
 │           └── logger.py            # Logger formatado com Rich
 └── tests/
     ├── test_protocol_se3_lhs.py     # Testes unitários das Fases 1-3 (SE(3), P0..P7, limites por cena)
     ├── test_lhs_balance.py          # Testes estatísticos de equilíbrio LHS e substituição Space-Filling
-    └── test_calibration_pipeline.py # Testes unitários e sintéticos da Fase 0 (Abóbada, Auto-Center, K/D/Hand-Eye)
+    ├── test_calibration_pipeline.py # Testes unitários e sintéticos da Fase 0 (Abóbada, Auto-Center, K/D/Hand-Eye)
+    └── test_frente_a_metrology.py   # Testes da Frente A (Blocos A1 a A5: sincronismo, Gate 2, térmico, profiler, MC)
 ```
 
 ---
@@ -115,10 +126,21 @@ poetry run python main.py --verify-plan --interactive --scenes scene_01 --reveri
 poetry run python main.py --analyze-plan --plan assets/dataset/poses_plan.json
 ```
 
-### Fase 3: Execução da Coleta Automática Pareada (`--collect`) e Retificação (`--rectify-dataset`)
+### Fase 3: Execução da Coleta Automática Pareada (`--collect`), Perfilamento (A4) e Incerteza (A5)
 ```bash
-# Coleta pareada (injeta calibration_profile.json e lhs_balance_report no metadata.json e salva imagens retificadas)
+# Coleta pareada (com warm-up térmico A3, sincronismo ativo A1 e incerteza Monte Carlo A5)
 poetry run python main.py --collect --plan assets/dataset/poses_plan.json
+
+# Pular warm-up térmico durante testes rápidos na bancada
+poetry run python main.py --calibrate-camera --skip-warmup
+poetry run python main.py --collect --plan assets/dataset/poses_plan.json --skip-warmup
+
+# Bloco A4: Perfilamento objetivo de uma cena ou de todo o dataset (gera scene.json + scene_profile_report.md)
+poetry run python main.py --profile-scene --scene-id planar_01 --image assets/dataset/planar_01/cam_01/rectified/manual_calibrado/p0_reference_start.jpg
+poetry run python main.py --profile-dataset --session assets/dataset
+
+# Bloco A5: Recalcular orçamento de incerteza Monte Carlo para H_gt (gera uncertainty_report.md)
+poetry run python main.py --compute-uncertainty --session assets/dataset
 
 # Retificar retroativamente um dataset existente
 poetry run python main.py --rectify-dataset --calibration-file assets/dataset/calibrations/calib_motog2025_mount01_20261113/calibration_profile.json

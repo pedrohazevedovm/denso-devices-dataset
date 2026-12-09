@@ -189,6 +189,9 @@ DEFAULT_CAMERA_PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
+VALID_CAPTURE_ORDER_MODES = ("auto_first", "manual_first", "alternating")
+
+
 @dataclass
 class SmartphoneConfig:
     """Configuração dos smartphones Android utilizando o aplicativo Cam-App (Camera2 HTTP Server)."""
@@ -209,7 +212,27 @@ class SmartphoneConfig:
     timeout_sec: float = 3.0
     max_retries: int = 4
     retry_backoff_sec: float = 0.5
+    # Bloco A1: Sincronismo ativo e buffer flush
+    transition_flush_frames: int = 2
+    max_convergence_retries: int = 8
+    retry_delay_sec: float = 0.25
+    focus_tolerance_diopters: float = 0.05
+    focus_tolerance_pct: float = 2.0
+    iso_tolerance: int = 0
+    exposure_tolerance_pct: float = 1.0
+    capture_order_mode: str = "auto_first"
     camera_names: Dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.capture_order_mode not in VALID_CAPTURE_ORDER_MODES:
+            raise ValueError(
+                f"capture_order_mode inválido: '{self.capture_order_mode}'. "
+                f"Valores válidos: {VALID_CAPTURE_ORDER_MODES}"
+            )
+        if self.transition_flush_frames < 0:
+            raise ValueError("transition_flush_frames deve ser >= 0.")
+        if self.max_convergence_retries < 1:
+            raise ValueError("max_convergence_retries deve ser >= 1.")
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "SmartphoneConfig":
@@ -252,6 +275,14 @@ class SmartphoneConfig:
             timeout_sec=float(data.get("timeout_sec", 3.0)),
             max_retries=int(data.get("max_retries", 4)),
             retry_backoff_sec=float(data.get("retry_backoff_sec", 0.5)),
+            transition_flush_frames=int(data.get("transition_flush_frames", 2)),
+            max_convergence_retries=int(data.get("max_convergence_retries", 8)),
+            retry_delay_sec=float(data.get("retry_delay_sec", 0.25)),
+            focus_tolerance_diopters=float(data.get("focus_tolerance_diopters", 0.05)),
+            focus_tolerance_pct=float(data.get("focus_tolerance_pct", 2.0)),
+            iso_tolerance=int(data.get("iso_tolerance", 0)),
+            exposure_tolerance_pct=float(data.get("exposure_tolerance_pct", 1.0)),
+            capture_order_mode=str(data.get("capture_order_mode", "auto_first")),
             camera_names=data.get("camera_names", {}),
         )
 
@@ -339,18 +370,42 @@ class BasePose:
         )
 
 
+CANONICAL_SCENE_CATEGORIES = (
+    "rich_texture",
+    "repetitive",
+    "low_texture",
+    "specular",
+    "industrial_hf",
+    "low_frequency",
+    "model_violation",
+)
+
+
 @dataclass
 class SceneConfig:
-    """Configuração de uma cena experimental."""
+    """Configuração de uma cena experimental (inclui limites por cena e propriedades físicas de planicidade)."""
     name: str = "scene_01"
-    scene_category: str = "planar_core"  # "planar_core" vs "model_violation"
+    scene_category: str = "planar_core"  # Canônicas: rich_texture, repetitive, low_texture, specular, industrial_hf, low_frequency, model_violation
     description: str = "Cenário experimental 01"
     p0_pose: BasePose = field(default_factory=BasePose)
     camera_presets: List[str] = field(default_factory=lambda: ["auto", "manual_calibrado"])
     lower_bounds: Optional[List[float]] = None
     upper_bounds: Optional[List[float]] = None
+    # Bloco A4 / A5: Parâmetros físicos de planicidade e validade da homografia global
+    global_homography_valid: Optional[bool] = None
+    plate_thickness_m: float = 0.0
+    planarity_deviation_mm: float = 0.0
+    volumetric_fraction: float = 0.0
 
     def __post_init__(self) -> None:
+        if self.global_homography_valid is None:
+            self.global_homography_valid = self.scene_category != "model_violation"
+        else:
+            self.global_homography_valid = bool(self.global_homography_valid)
+        self.plate_thickness_m = float(self.plate_thickness_m)
+        self.planarity_deviation_mm = float(self.planarity_deviation_mm)
+        self.volumetric_fraction = float(self.volumetric_fraction)
+
         if self.lower_bounds is not None:
             if len(self.lower_bounds) != 6:
                 raise ValueError(
@@ -368,6 +423,16 @@ class SceneConfig:
                 raise ValueError(
                     f"Cena '{self.name}': lower_bounds ({self.lower_bounds}) não pode exceder upper_bounds ({self.upper_bounds})."
                 )
+
+    def physical_properties_dict(self) -> Dict[str, Any]:
+        """Retorna as propriedades físicas de planicidade (Bloco A4 / A5)."""
+        return {
+            "scene_category": self.scene_category,
+            "global_homography_valid": bool(self.global_homography_valid),
+            "plate_thickness_m": float(self.plate_thickness_m),
+            "planarity_deviation_mm": float(self.planarity_deviation_mm),
+            "volumetric_fraction": float(self.volumetric_fraction),
+        }
 
     def resolve_bounds(
         self, fallback_sampling: Optional[PoseSamplingConfig] = None
@@ -420,6 +485,7 @@ class SceneConfig:
 
         lower = data.get("lower_bounds")
         upper = data.get("upper_bounds")
+        raw_h_valid = data.get("global_homography_valid")
 
         return cls(
             name=str(data.get("name", data.get("scene_id", "scene_01"))),
@@ -429,6 +495,10 @@ class SceneConfig:
             camera_presets=presets,
             lower_bounds=[float(v) for v in lower] if lower is not None else None,
             upper_bounds=[float(v) for v in upper] if upper is not None else None,
+            global_homography_valid=bool(raw_h_valid) if raw_h_valid is not None else None,
+            plate_thickness_m=float(data.get("plate_thickness_m", 0.0)),
+            planarity_deviation_mm=float(data.get("planarity_deviation_mm", 0.0)),
+            volumetric_fraction=float(data.get("volumetric_fraction", 0.0)),
         )
 
 
@@ -460,6 +530,7 @@ class CalibrationConfig:
     charuco_square_length_m: float = 0.030
     charuco_marker_length_m: float = 0.022
     charuco_dictionary: str = "DICT_4X4_50"
+    charuco_plate_thickness_m: float = 0.0
     auto_center_p0: bool = True
     center_marker_id: int = 8
     center_max_iterations: int = 5
@@ -470,6 +541,13 @@ class CalibrationConfig:
     center_align_roll: bool = True
     center_max_step_mm: float = 35.0
     center_max_step_deg: float = 5.0
+    # Bloco A2: Alinhamento focal, aspecto fixo, diagnóstico por vista e Gate 2
+    align_dome_radius_to_focus: bool = True
+    focus_distance_mismatch_warn_mm: float = 20.0
+    fix_aspect_ratio: bool = True
+    max_view_rmse_px: float = 1.5
+    max_accepted_reprojection_rmse_px: float = 0.60
+    max_accepted_hand_eye_rmse_mm: float = 4.5
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "CalibrationConfig":
@@ -500,6 +578,9 @@ class CalibrationConfig:
             charuco_square_length_m=float(charuco_data.get("square_length_m", data.get("charuco_square_length_m", 0.030))),
             charuco_marker_length_m=float(charuco_data.get("marker_length_m", data.get("charuco_marker_length_m", 0.022))),
             charuco_dictionary=str(charuco_data.get("dictionary", data.get("charuco_dictionary", "DICT_4X4_50"))),
+            charuco_plate_thickness_m=float(
+                charuco_data.get("plate_thickness_m", data.get("charuco_plate_thickness_m", 0.0))
+            ),
             auto_center_p0=bool(data.get("auto_center_p0", True)),
             center_marker_id=int(data.get("center_marker_id", 8)),
             center_max_iterations=int(data.get("center_max_iterations", 5)),
@@ -510,7 +591,89 @@ class CalibrationConfig:
             center_align_roll=bool(data.get("center_align_roll", True)),
             center_max_step_mm=float(data.get("center_max_step_mm", 35.0)),
             center_max_step_deg=float(data.get("center_max_step_deg", 5.0)),
+            align_dome_radius_to_focus=bool(data.get("align_dome_radius_to_focus", True)),
+            focus_distance_mismatch_warn_mm=float(data.get("focus_distance_mismatch_warn_mm", 20.0)),
+            fix_aspect_ratio=bool(data.get("fix_aspect_ratio", True)),
+            max_view_rmse_px=float(data.get("max_view_rmse_px", 1.5)),
+            max_accepted_reprojection_rmse_px=float(data.get("max_accepted_reprojection_rmse_px", 0.60)),
+            max_accepted_hand_eye_rmse_mm=float(data.get("max_accepted_hand_eye_rmse_mm", 4.5)),
         )
+
+
+@dataclass
+class ThermalConfig:
+    """Bloco A3: Configuração de controle térmico (warm-up padronizado e telemetria de temperatura/bateria)."""
+    warmup_enabled: bool = True
+    warmup_duration_sec: float = 600.0
+    warmup_poll_interval_sec: float = 15.0
+    read_telemetry_via_adb: bool = True
+    adb_serial: Optional[str] = None
+    adb_timeout_sec: float = 3.0
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ThermalConfig":
+        return cls(
+            warmup_enabled=bool(data.get("warmup_enabled", True)),
+            warmup_duration_sec=float(data.get("warmup_duration_sec", 600.0)),
+            warmup_poll_interval_sec=float(data.get("warmup_poll_interval_sec", 15.0)),
+            read_telemetry_via_adb=bool(data.get("read_telemetry_via_adb", True)),
+            adb_serial=str(data["adb_serial"]) if data.get("adb_serial") else None,
+            adb_timeout_sec=float(data.get("adb_timeout_sec", 3.0)),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "warmup_enabled": self.warmup_enabled,
+            "warmup_duration_sec": self.warmup_duration_sec,
+            "warmup_poll_interval_sec": self.warmup_poll_interval_sec,
+            "read_telemetry_via_adb": self.read_telemetry_via_adb,
+            "adb_serial": self.adb_serial,
+            "adb_timeout_sec": self.adb_timeout_sec,
+        }
+
+
+@dataclass
+class UncertaintyConfig:
+    """Bloco A5: Configuração da propagação Monte Carlo de incerteza para H_gt."""
+    mc_samples: int = 1000
+    mc_seed: int = 42
+    robot_pos_sigma_mm: float = 0.02
+    robot_rot_sigma_deg: float = 0.005
+    plate_thickness_tolerance_m: float = 0.0002
+    default_intrinsic_sigma_px: float = 0.5
+    default_hand_eye_trans_sigma_mm: float = 1.0
+    default_hand_eye_rot_sigma_deg: float = 0.2
+    default_plane_angle_sigma_deg: float = 0.2
+    default_plane_dist_sigma_m: float = 0.0005
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "UncertaintyConfig":
+        return cls(
+            mc_samples=int(data.get("mc_samples", 1000)),
+            mc_seed=int(data.get("mc_seed", 42)),
+            robot_pos_sigma_mm=float(data.get("robot_pos_sigma_mm", 0.02)),
+            robot_rot_sigma_deg=float(data.get("robot_rot_sigma_deg", 0.005)),
+            plate_thickness_tolerance_m=float(data.get("plate_thickness_tolerance_m", 0.0002)),
+            default_intrinsic_sigma_px=float(data.get("default_intrinsic_sigma_px", 0.5)),
+            default_hand_eye_trans_sigma_mm=float(data.get("default_hand_eye_trans_sigma_mm", 1.0)),
+            default_hand_eye_rot_sigma_deg=float(data.get("default_hand_eye_rot_sigma_deg", 0.2)),
+            default_plane_angle_sigma_deg=float(data.get("default_plane_angle_sigma_deg", 0.2)),
+            default_plane_dist_sigma_m=float(data.get("default_plane_dist_sigma_m", 0.0005)),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "mc_samples": self.mc_samples,
+            "mc_seed": self.mc_seed,
+            "robot_pos_sigma_mm": self.robot_pos_sigma_mm,
+            "robot_rot_sigma_deg": self.robot_rot_sigma_deg,
+            "plate_thickness_tolerance_m": self.plate_thickness_tolerance_m,
+            "default_intrinsic_sigma_px": self.default_intrinsic_sigma_px,
+            "default_hand_eye_trans_sigma_mm": self.default_hand_eye_trans_sigma_mm,
+            "default_hand_eye_rot_sigma_deg": self.default_hand_eye_rot_sigma_deg,
+            "default_plane_angle_sigma_deg": self.default_plane_angle_sigma_deg,
+            "default_plane_dist_sigma_m": self.default_plane_dist_sigma_m,
+        }
 
 
 @dataclass
@@ -547,6 +710,8 @@ class AppConfig:
     smartphone: SmartphoneConfig = field(default_factory=SmartphoneConfig)
     sampling: PoseSamplingConfig = field(default_factory=PoseSamplingConfig)
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
+    thermal: ThermalConfig = field(default_factory=ThermalConfig)
+    uncertainty: UncertaintyConfig = field(default_factory=UncertaintyConfig)
     scenes: List[SceneConfig] = field(default_factory=list)
     dataset: DatasetConfig = field(default_factory=DatasetConfig)
 
@@ -580,6 +745,8 @@ class AppConfig:
             smartphone=SmartphoneConfig.from_dict(data.get("smartphone", {})),
             sampling=PoseSamplingConfig.from_dict(sampling_raw or {}),
             calibration=CalibrationConfig.from_dict(data.get("calibration", {})),
+            thermal=ThermalConfig.from_dict(data.get("thermal", {})),
+            uncertainty=UncertaintyConfig.from_dict(data.get("uncertainty", {})),
             scenes=scenes,
             dataset=DatasetConfig.from_dict(data.get("dataset", {})),
         )

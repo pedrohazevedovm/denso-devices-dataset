@@ -16,6 +16,10 @@ from ..calibration.calibration_solver import (
     compute_planar_homography_gt,
     compute_plane_normal_and_distance_in_cam,
 )
+from ..calibration.uncertainty import (
+    extract_base_plane_in_meters,
+    propagate_homography_uncertainty_mc,
+)
 from ..config import (
     AUTO_MODE_DESCRIPTION,
     MANUAL_CALIBRADO_DESCRIPTION,
@@ -41,6 +45,7 @@ from ..schemas import (
     compute_file_sha256,
 )
 from ..smartphone.phone_controller import SmartphoneController
+from ..smartphone.thermal_manager import ThermalManager
 from ..utils.logger import console, logger
 from .session_manager import SessionManager
 
@@ -146,7 +151,22 @@ class DatasetCollector:
 
         return plan_doc
 
-    def run(self) -> bool:
+    def _resolve_preset_order(self, pose_step_index: int) -> List[str]:
+        """Retorna a ordem de disparo de presets conforme `capture_order_mode` (Bloco A1)."""
+        mode = self.config.smartphone.capture_order_mode
+        if mode == "manual_first":
+            base_order = ["manual_calibrado", "auto"]
+        elif mode == "alternating":
+            base_order = (
+                ["auto", "manual_calibrado"]
+                if (pose_step_index % 2 == 1)
+                else ["manual_calibrado", "auto"]
+            )
+        else:
+            base_order = ["auto", "manual_calibrado"]
+        return [p for p in base_order if p in self.config.smartphone.active_presets]
+
+    def run(self, skip_warmup: bool = False) -> bool:
         """Executa a Fase 3 completa sobre todas as poses aprovadas no plano congelado."""
         console.rule(
             "[bold green]Fase 3: Coleta Automática Pareada em SE(3) (DENSO VS-050 + Cam-App)[/bold green]"
@@ -164,6 +184,7 @@ class DatasetCollector:
                 self._load_calibration_profile(candidate_cal)
 
         plan_doc = self._load_or_prepare_frozen_plan()
+        thermal_mgr = ThermalManager(self.config.thermal, dry_run=self.config.dry_run)
 
         # 1. Conectar Robô
         logger.info("--- [Passo 1/4] Conectando ao Robô DENSO VS-050 ---")
@@ -181,6 +202,15 @@ class DatasetCollector:
         for device_id in self.smartphone.connected_devices:
             self.smartphone.prepare_camera(device_id)
 
+        # Bloco A3: Warm-Up térmico antes da coleta da Fase 3
+        primary_dev = self.smartphone.connected_devices[0]
+        thermal_session = thermal_mgr.run_warmup(
+            phone=self.smartphone,
+            device_id=primary_dev,
+            target_preset="manual_calibrado",
+            skip_warmup=skip_warmup,
+        )
+
         # 3. Executar Coleta Pareada por Cena
         logger.info("--- [Passo 3/4] Executando Coleta Pareada nas Poses Aprovadas (P0..P7) ---")
         metadata_scenes: Dict[str, Any] = {}
@@ -189,17 +219,30 @@ class DatasetCollector:
         tcp_mat = tcp_offset_to_matrix(self.config.robot.tcp_offset, euler_convention=self.euler_convention)
         tcp_mat_list = matrix_to_row_major_list(tcp_mat)
 
-        # Extrair matriz Hand-Eye ^T T_C (em mm) e pose do plano na base se calibration_profile estiver ativo
+        # Extrair matriz Hand-Eye ^T T_C (em mm/m), plano calibrado e foco travado da Fase 0
         t_tcp_to_cam_mm = np.eye(4, dtype=np.float64)
+        t_tcp_to_cam_m = np.eye(4, dtype=np.float64)
         t_base_to_board_mm: Optional[np.ndarray] = None
         locked_calib_focus: Optional[float] = None
+        n_base_plane: Optional[np.ndarray] = None
+        d_base_plane_m: Optional[float] = None
+        board_anchor_m: Optional[np.ndarray] = None
+        cal_profile_dict: Optional[Dict[str, Any]] = None
+        charuco_plate_thickness_m = float(self.config.calibration.charuco_plate_thickness_m)
+
         if self.calibration_profile is not None:
+            cal_profile_dict = self.calibration_profile.to_dict()
+            charuco_plate_thickness_m = float(
+                cal_profile_dict.get("charuco_plate_thickness_m", charuco_plate_thickness_m)
+            )
             he = self.calibration_profile.hand_eye
             if "T_tcp_approx_to_camera_mm" in he:
                 t_tcp_to_cam_mm = np.asarray(he["T_tcp_approx_to_camera_mm"], dtype=np.float64)
             elif "T_tcp_approx_to_camera" in he:
                 t_tcp_to_cam_mm = np.asarray(he["T_tcp_approx_to_camera"], dtype=np.float64).copy()
                 t_tcp_to_cam_mm[:3, 3] *= 1000.0
+            t_tcp_to_cam_m = t_tcp_to_cam_mm.copy()
+            t_tcp_to_cam_m[:3, 3] /= 1000.0
 
             if "T_base_to_board_mean_mm" in he:
                 t_base_to_board_mm = np.asarray(he["T_base_to_board_mean_mm"], dtype=np.float64)
@@ -208,6 +251,10 @@ class DatasetCollector:
                 t_base_to_board_mm[:3, 3] *= 1000.0
 
             locked_calib_focus = self.calibration_profile.locked_camera_params.get("focus_distance_diopters")
+            try:
+                n_base_plane, d_base_plane_m, board_anchor_m = extract_base_plane_in_meters(cal_profile_dict)
+            except ValueError as exc:
+                logger.warning(f"Plano base indisponível para incerteza Monte Carlo: {exc}")
 
         try:
             for scene_idx, (scene_id, scene_plan) in enumerate(plan_doc.scenes.items(), start=1):
@@ -216,7 +263,11 @@ class DatasetCollector:
                 )
                 p0_pose: Pose = ensure_pose(scene_plan.p0_cartesian)
                 t_b_t0 = pose_to_matrix(p0_pose, euler_convention=self.euler_convention)
+                t_b_t0_m = t_b_t0.copy()
+                t_b_t0_m[:3, 3] /= 1000.0
                 t_b_c0 = t_b_t0 @ t_tcp_to_cam_mm
+                delta_thickness_m = float(scene_plan.plate_thickness_m) - charuco_plate_thickness_m
+                h_valid = bool(scene_plan.global_homography_valid)
 
                 # Posicionar em P0 e calibrar 'manual_calibrado' a partir de 'auto' no início da cena
                 self.robot.move_cartesian(p0_pose)
@@ -249,7 +300,8 @@ class DatasetCollector:
                 ]
                 logger.info(
                     f"[{scene_id}] Total de poses aprovadas para coleta: {len(approved_poses)} "
-                    f"(rejeitadas preservadas no histórico: {len(rejected_poses)})"
+                    f"(rejeitadas preservadas no histórico: {len(rejected_poses)} | "
+                    f"global_homography_valid={h_valid})"
                 )
 
                 executed_pairs: List[Dict[str, Any]] = []
@@ -271,6 +323,8 @@ class DatasetCollector:
                     pose_before: Pose = self.robot.get_cartesian_pose()
                     joints_before: Joint = self.robot.get_joints_pose()
                     t_b_tk_before = pose_to_matrix(pose_before, euler_convention=self.euler_convention)
+                    t_b_tk_before_m = t_b_tk_before.copy()
+                    t_b_tk_before_m[:3, 3] /= 1000.0
                     delta_before_mat, xi_before = compute_relative_transform(
                         t_b_t0, t_b_tk_before, euler_convention=self.euler_convention
                     )
@@ -279,28 +333,56 @@ class DatasetCollector:
                     t_b_ck_before = t_b_tk_before @ t_tcp_to_cam_mm
                     delta_cam_before_mat = invert_se3(t_b_c0) @ t_b_ck_before
 
-                    # Homografia teórica H_gt em relação a P0 (quando calibração Fase 0 está disponível)
+                    # Bloco A5: Homografia retificada H_{ref->cur} e Incerteza Monte Carlo (somente se planar)
+                    unc_res: Dict[str, Any] = {
+                        "H_ref_to_cur_rectified": None,
+                        "H_gt_corner_sigma_px": None,
+                        "H_gt_corner_mean_rmse_px": None,
+                        "H_gt_corner_p95_px": None,
+                    }
                     h_gt_list: Optional[List[List[float]]] = None
-                    if self.rectifier is not None and t_base_to_board_mm is not None:
+                    if (
+                        h_valid
+                        and self.rectifier is not None
+                        and n_base_plane is not None
+                        and d_base_plane_m is not None
+                    ):
+                        unc_res = propagate_homography_uncertainty_mc(
+                            k_rect=self.rectifier.k_rectified,
+                            t_b_f0_m=t_b_t0_m,
+                            t_b_fk_m=t_b_tk_before_m,
+                            t_f_c_m=t_tcp_to_cam_m,
+                            n_base=n_base_plane,
+                            d_base_m=d_base_plane_m,
+                            resolution_px=self.rectifier.resolution_px,
+                            global_homography_valid=True,
+                            delta_thickness_m=delta_thickness_m,
+                            board_anchor_m=board_anchor_m,
+                            uncertainty_cfg=self.config.uncertainty,
+                            calibration_profile=cal_profile_dict,
+                            mc_samples=self.config.uncertainty.mc_samples,
+                            seed=self.config.uncertainty.mc_seed + (wp_idx - 1),
+                        )
+                        h_gt_list = unc_res["H_ref_to_cur_rectified"]
+                    elif h_valid and self.rectifier is not None and t_base_to_board_mm is not None:
                         t_ck_c0 = invert_se3(t_b_ck_before) @ t_b_c0
                         n_c0, d_c0 = compute_plane_normal_and_distance_in_cam(t_b_c0, t_base_to_board_mm)
                         h_gt_mat = compute_planar_homography_gt(
                             self.rectifier.k_rectified, t_ck_c0, n_c0, d_c0
                         )
                         h_gt_list = matrix_to_row_major_list(h_gt_mat)
+                        unc_res["H_ref_to_cur_rectified"] = h_gt_list
 
-                    # 4 & 5. Captura Pareada ('auto' seguida de 'manual_calibrado' SEM mover o robô)
+                    # 4 & 5. Captura Pareada SEM mover o robô (respeitando capture_order_mode + barreira ativa A1)
+                    preset_order = self._resolve_preset_order(wp_idx)
                     captures_by_camera: Dict[str, Dict[str, Any]] = {}
 
                     for device_id in self.smartphone.connected_devices:
                         cam_folder_name = self.smartphone.device_names.get(device_id, device_id)
                         captures_by_camera[cam_folder_name] = {}
 
-                        for preset_name in ("auto", "manual_calibrado"):
-                            if preset_name not in self.config.smartphone.active_presets:
-                                continue
-
-                            self.smartphone.apply_preset(preset_name, device_id=device_id)
+                        for preset_name in preset_order:
+                            self.smartphone.apply_preset(preset_name, device_id=device_id, run_convergence=True)
                             target_cam_dir = self.output_dir / scene_id / cam_folder_name / preset_name
                             timestamp_host_ns = time.time_ns()
 
@@ -308,6 +390,8 @@ class DatasetCollector:
                                 device_id=device_id,
                                 target_dir=target_cam_dir,
                                 target_filename=pose_cand.filename,
+                                use_cached_converged=True,
+                                require_convergence=True,
                             )
 
                             if saved_path and saved_path.exists():
@@ -316,12 +400,36 @@ class DatasetCollector:
                                 effective_meta = self.smartphone.get_last_telemetry(device_id) or {}
                                 applied_settings = self.smartphone.get_last_applied_settings(device_id) or {}
                                 requested_preset = self.smartphone.get_device_presets(device_id).get(preset_name, {})
+                                trans_tel = self.smartphone.get_last_transition_telemetry(device_id)
 
                                 param_audit = audit_camera_parameters(
                                     preset_name=preset_name,
                                     requested_settings=applied_settings or requested_preset,
                                     effective_metadata=effective_meta,
+                                    focus_tol_diopters=self.config.smartphone.focus_tolerance_diopters,
+                                    iso_tol=self.config.smartphone.iso_tolerance,
+                                    focus_tol_pct=self.config.smartphone.focus_tolerance_pct,
+                                    exposure_tol_pct=self.config.smartphone.exposure_tolerance_pct,
+                                    check_manual_3a_off=True,
+                                    check_auto_3a_converged=True,
                                 )
+                                quality_flags = list(trans_tel.get("quality_flags", []))
+                                audit_passed = bool(
+                                    param_audit["compliant"]
+                                    and trans_tel.get("audit_passed", True)
+                                    and ("CONVERGENCE_TIMEOUT" not in quality_flags)
+                                )
+                                param_audit["compliant"] = audit_passed
+                                param_audit["audit_passed"] = audit_passed
+                                param_audit["quality_flags"] = quality_flags
+
+                                thermal_sample = thermal_mgr.sample_telemetry(
+                                    phone=self.smartphone,
+                                    device_id=device_id,
+                                    extra_metadata=effective_meta,
+                                    query_status=False,
+                                )
+
                                 img_qa = _inspect_image_integrity(
                                     saved_path,
                                     expected_camera_id=self.config.smartphone.camera_physical_id,
@@ -367,6 +475,14 @@ class DatasetCollector:
                                     "applied_settings": applied_settings,
                                     "effective_metadata": effective_meta,
                                     "parameter_audit": param_audit,
+                                    "flush_frames_discarded": int(trans_tel.get("flush_frames_discarded", 0)),
+                                    "convergence_retries": int(trans_tel.get("convergence_retries", 0)),
+                                    "transition_elapsed_ms": float(trans_tel.get("transition_elapsed_ms", 0.0)),
+                                    "audit_passed": audit_passed,
+                                    "quality_flags": quality_flags,
+                                    "device_temp_c": thermal_sample.get("device_temp_c"),
+                                    "battery_level_pct": thermal_sample.get("battery_level_pct"),
+                                    "elapsed_session_sec": thermal_sample.get("elapsed_session_sec"),
                                     "image_qa": img_qa,
                                 }
                                 captures_by_camera[cam_folder_name][preset_name] = mode_record
@@ -394,6 +510,7 @@ class DatasetCollector:
                         "variation_type": pose_cand.variation_type,
                         "repeat_index": pose_cand.repeat_index,
                         "filename": pose_cand.filename,
+                        "capture_order_used": preset_order,
                         "replaces_pose_id": pose_cand.replaces_pose_id,
                         "replacement_seed": pose_cand.replacement_seed,
                         "robot_geometry": {
@@ -422,6 +539,10 @@ class DatasetCollector:
                             "xi_measured_after_local": [round(float(v), 6) for v in xi_after],
                             "delta_t_measured_after_4x4": matrix_to_row_major_list(delta_after_mat),
                             "homography_gt_from_p0_3x3": h_gt_list,
+                            "H_ref_to_cur_rectified": unc_res["H_ref_to_cur_rectified"],
+                            "H_gt_corner_sigma_px": unc_res["H_gt_corner_sigma_px"],
+                            "H_gt_corner_mean_rmse_px": unc_res["H_gt_corner_mean_rmse_px"],
+                            "H_gt_corner_p95_px": unc_res["H_gt_corner_p95_px"],
                             "positioning_error_mm": round(pos_err_mm, 6),
                             "positioning_error_deg": round(pos_err_deg, 6),
                             "inter_capture_drift_mm": round(drift_mm, 6),
@@ -448,6 +569,7 @@ class DatasetCollector:
                                 ),
                                 "scene_id": scene_id,
                                 "scene_category": scene_plan.scene_category,
+                                "global_homography_valid": h_valid,
                                 "smartphone_id": self.config.smartphone.smartphone_id,
                                 "camera_name": cam_name,
                                 "camera_physical_id": self.config.smartphone.camera_physical_id,
@@ -458,6 +580,7 @@ class DatasetCollector:
                                 "pose_family": pose_cand.pose_family,
                                 "variation_type": pose_cand.variation_type,
                                 "repeat_index": pose_cand.repeat_index,
+                                "capture_order_used": ",".join(preset_order),
                                 "mode": mode_name,
                                 "relative_path": mode_data.get("relative_path"),
                                 "sha256": mode_data.get("sha256"),
@@ -487,7 +610,22 @@ class DatasetCollector:
                                 "lens_state": eff.get("lens_state"),
                                 "ois_mode": eff.get("lens_optical_stabilization_mode"),
                                 "eis_mode": eff.get("control_video_stabilization_mode"),
+                                "flush_frames_discarded": mode_data.get("flush_frames_discarded"),
+                                "convergence_retries": mode_data.get("convergence_retries"),
+                                "transition_elapsed_ms": mode_data.get("transition_elapsed_ms"),
+                                "audit_passed": mode_data.get("audit_passed"),
                                 "audit_compliant": audit.get("compliant"),
+                                "quality_flags": ";".join(mode_data.get("quality_flags", [])),
+                                "device_temp_c": mode_data.get("device_temp_c"),
+                                "battery_level_pct": mode_data.get("battery_level_pct"),
+                                "elapsed_session_sec": mode_data.get("elapsed_session_sec"),
+                                "H_gt_corner_sigma_px": (
+                                    json.dumps(unc_res["H_gt_corner_sigma_px"])
+                                    if unc_res["H_gt_corner_sigma_px"] is not None
+                                    else ""
+                                ),
+                                "H_gt_corner_mean_rmse_px": unc_res["H_gt_corner_mean_rmse_px"],
+                                "H_gt_corner_p95_px": unc_res["H_gt_corner_p95_px"],
                                 "image_valid": qa.get("valid"),
                                 "image_width": qa.get("width"),
                                 "image_height": qa.get("height"),
@@ -514,6 +652,15 @@ class DatasetCollector:
                     "scene_id": scene_id,
                     "scene_category": scene_plan.scene_category,
                     "description": scene_plan.description,
+                    "global_homography_valid": h_valid,
+                    "plate_thickness_m": float(scene_plan.plate_thickness_m),
+                    "physical_properties": {
+                        "scene_category": scene_plan.scene_category,
+                        "global_homography_valid": h_valid,
+                        "plate_thickness_m": float(scene_plan.plate_thickness_m),
+                        "planarity_deviation_mm": float(scene_plan.planarity_deviation_mm),
+                        "volumetric_fraction": float(scene_plan.volumetric_fraction),
+                    },
                     "euler_convention": self.euler_convention,
                     "p0_base_pose": scene_plan.p0_cartesian,
                     "p0_base_joints": scene_plan.p0_joints,
@@ -545,6 +692,7 @@ class DatasetCollector:
                     "T_tcp_camera": he.get("T_tcp_approx_to_camera"),
                     "intrinsic_reprojection_rmse_px": intr.get("reprojection_rmse_px"),
                     "hand_eye_translation_rmse_mm": val_m.get("board_translation_rmse_mm"),
+                    "gate_2_status": self.calibration_profile.gate_2_status,
                     "profile": self.calibration_profile.to_dict(),
                 }
 
@@ -556,6 +704,7 @@ class DatasetCollector:
                 "dry_run": self.config.dry_run,
                 "plan_sha256": plan_doc.plan_sha256,
                 "calibration": calib_summary,
+                "thermal_session": thermal_session,
                 "provenance": {
                     "smartphone_id": self.config.smartphone.smartphone_id,
                     "camera_physical_id": self.config.smartphone.camera_physical_id,
@@ -565,6 +714,9 @@ class DatasetCollector:
                 "camera_info": {
                     "app": "Cam-App (com.robotics.camera - Camera2 HTTP Server)",
                     "active_presets": self.config.smartphone.active_presets,
+                    "capture_order_mode": self.config.smartphone.capture_order_mode,
+                    "transition_flush_frames": self.config.smartphone.transition_flush_frames,
+                    "max_convergence_retries": self.config.smartphone.max_convergence_retries,
                     "mode_descriptions": {
                         "auto": AUTO_MODE_DESCRIPTION,
                         "manual_calibrado": MANUAL_CALIBRADO_DESCRIPTION,

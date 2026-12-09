@@ -39,6 +39,16 @@ smartphone:
   max_retries: 4
   retry_backoff_sec: 0.5
 
+  # Bloco A1: Sincronismo ativo auto -> manual_calibrado (Gate 1 = 100%)
+  transition_flush_frames: 2       # Capturas descartadas após POST /config para esvaziar o buffer Camera2
+  max_convergence_retries: 8       # Limite de verificações ativas de X-Camera-Metadata
+  retry_delay_sec: 0.25            # Intervalo (s) entre tentativas na barreira de convergência
+  focus_tolerance_diopters: 0.05   # Tolerância absoluta de foco em Dioptrias (±0.05 D)
+  focus_tolerance_pct: 2.0         # Tolerância relativa de foco (±2% do solicitado; aplica max(abs, pct))
+  iso_tolerance: 0                 # Tolerância de ISO na convergência manual_calibrado (0 = exato)
+  exposure_tolerance_pct: 1.0      # Tolerância relativa de exposição (±1%)
+  capture_order_mode: "auto_first" # "auto_first" (padrão), "manual_first", ou "alternating"
+
   # Apenas duas configurações de câmera são utilizadas: "auto" e "manual_calibrado"
   active_presets:
     - "auto"
@@ -69,14 +79,14 @@ smartphone:
       eis_enabled: false
 
   camera_names:
-    "192.168.155.44": "cam_01_moto_razr_60_ultra"
+    "192.168.155.44": "cam_01_moto_g_2025"
     "192.168.158.48": "cam_01_moto_edge_40"
     "192.168.158.65": "cam_01_moto_g_2025"
 
 # Fase 0: Calibração Automatizada "2 em 1" (Intrínsecos K, D + Hand-Eye AX = XB via ChArUco)
 calibration:
-  calibration_id: "calib_motog2025_mount01_20261118"
-  calibration_file: "assets/dataset/calibrations/calib_motog2025_mount01_20261118/calibration_profile.json"
+  calibration_id: "calib_motog2025_mount01_20261119"
+  calibration_file: "assets/dataset/calibrations/calib_motog2025_mount01_20261119/calibration_profile.json"
   output_dir: "assets/dataset/calibrations"
   rectify_on_collect: true       # Salva automaticamente o par retificado em rectified/ durante --collect
   p_cal_0_pose:
@@ -111,6 +121,36 @@ calibration:
   center_align_roll: true
   center_max_step_mm: 35.0
   center_max_step_deg: 5.0
+  # Bloco A2: Rigor metrológico da Fase 0 (Gate 2 <= 0.60 px)
+  align_dome_radius_to_focus: true        # Alinha d0 automaticamente a 1000 / focus_distance_diopters
+  focus_distance_mismatch_warn_mm: 20.0   # Alerta se |d0 - d_focal| exceder este limiar (mm)
+  fix_aspect_ratio: true                  # Aplica cv2.CALIB_FIX_ASPECT_RATIO (pixels quadrados CMOS)
+  max_view_rmse_px: 1.5                   # Limiar para sinalizar vista outlier em per_view_diagnostics
+  max_accepted_reprojection_rmse_px: 0.60 # Critério Gate 2: RMSE global de reprojeção (px)
+  max_accepted_hand_eye_rmse_mm: 4.5      # Critério Gate 2: RMSE translacional do alvo Hand-Eye (mm)
+  charuco_plate_thickness_m: 0.0          # Espessura física da placa ChArUco (m) para compensação Δe (Bloco A5)
+
+# Bloco A3: Controle Térmico de Sessão (estabilização de intrínsecos antes da Fase 0 e Fase 3)
+thermal:
+  warmup_enabled: true                    # Desabilite temporariamente ou use --skip-warmup em desenvolvimento
+  warmup_duration_sec: 600.0              # Duração padrão do aquecimento térmico (10 min)
+  warmup_poll_interval_sec: 15.0          # Intervalo entre leituras de /status + captura descartada
+  read_telemetry_via_adb: true            # Fallback opcional via `adb shell dumpsys battery`
+  adb_serial: null                        # Serial específico do dispositivo ADB (null = dispositivo padrão)
+  adb_timeout_sec: 3.0
+
+# Bloco A5: Orçamento de Incerteza Monte Carlo para H_gt (propagação em SE(3))
+uncertainty:
+  mc_samples: 1000                        # Número de amostras Monte Carlo por pose (M = 1000)
+  mc_seed: 42                             # Semente fixa para reprodutibilidade
+  robot_pos_sigma_mm: 0.02                # Repetibilidade posicional do DENSO VS-050 (ISO 9283, mm)
+  robot_rot_sigma_deg: 0.005              # Repetibilidade angular estimada do robô (graus)
+  plate_thickness_tolerance_m: 0.0002     # Incerteza do paquímetro na espessura da placa (0.2 mm)
+  default_intrinsic_sigma_px: 0.5         # Fallback caso stdDeviationsIntrinsics esteja ausente
+  default_hand_eye_trans_sigma_mm: 1.0
+  default_hand_eye_rot_sigma_deg: 0.2
+  default_plane_angle_sigma_deg: 0.2
+  default_plane_dist_sigma_m: 0.0005
 
 # Parâmetros de Geração das Famílias de Poses P0..P7 em SE(3) (Referencial Local T_0)
 # Nota: Os vetores lower_bounds e upper_bounds ([l, u]) são definidos individualmente dentro de cada item em scenes:.
@@ -131,8 +171,12 @@ sampling:
 
 scenes:
   - name: "scene_01"
-    scene_category: "black_cube"
-    description: "Cubo Preto"
+    scene_category: "model_violation"
+    description: "Cubo Preto (objeto 3D)"
+    global_homography_valid: false        # Objeto 3D: nunca computar H_gt global (grava null)
+    plate_thickness_m: 0.0
+    planarity_deviation_mm: 40.0          # Altura aproximada de relevo 3D (δ_z)
+    volumetric_fraction: 0.35             # Fração volumétrica estimada (f_3D)
     camera_presets:
       - "auto"
       - "manual_calibrado"
@@ -143,8 +187,12 @@ scenes:
     upper_bounds: [80.0, 160.0, 100.0, 15.0, 8.0, 15.0]
 
   - name: "scene_02"
-    scene_category: "fox"
-    description: "raposa"
+    scene_category: "model_violation"
+    description: "Raposa (objeto 3D)"
+    global_homography_valid: false        # Objeto 3D: nunca computar H_gt global (grava null)
+    plate_thickness_m: 0.0
+    planarity_deviation_mm: 90.0
+    volumetric_fraction: 0.45
     camera_presets:
       - "auto"
       - "manual_calibrado"
@@ -153,6 +201,20 @@ scenes:
     # Vetores de limites [x, y, z, rx, ry, rz] (mm e graus) específicos desta cena
     lower_bounds: [-50.0, -150.0, -100.0, -15.0, -5.0, -15.0]
     upper_bounds: [30.0, 150.0, 100.0, 15.0, 3.0, 15.0]
+
+  # Exemplo de cena planar (descomente/adapte ao coletar placas planares com H_gt):
+  # - name: "planar_01"
+  #   scene_category: "rich_texture"      # rich_texture | repetitive | low_texture | specular | industrial_hf | low_frequency | model_violation
+  #   description: "Placa planar de textura rica"
+  #   global_homography_valid: true
+  #   plate_thickness_m: 0.0030           # Espessura medida no paquímetro (m) para Δe = e_cena - e_charuco
+  #   planarity_deviation_mm: 0.1
+  #   volumetric_fraction: 0.0
+  #   camera_presets: ["auto", "manual_calibrado"]
+  #   p0_pose:
+  #     cartesian: [218.54, -316.54, 552.22, -45.54, 87.49, -134.55, 5]
+  #   lower_bounds: [-30.0, -25.0, -40.0, -10.0, -10.0, -15.0]
+  #   upper_bounds: [30.0, 25.0, 40.0, 10.0, 10.0, 15.0]
 
 dataset:
   output_dir: "assets/dataset"
